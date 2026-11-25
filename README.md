@@ -1,1 +1,1 @@
-# edge-ai
+# Animula
