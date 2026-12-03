@@ -19,8 +19,9 @@ not yet checked).
 | CUDA | 13.2 (`nvcc` V13.2.86) | `[verified 2026-11-25]` |
 | Ubuntu | 24.04 | `[unverified]` |
 | TensorRT | 10.16.x | `[unverified]` |
-| Python | 3.12 | `[unverified]` |
-| Power mode | — | `[unverified]`; recorded per result |
+| Docker NVIDIA runtime | NVIDIA Container Toolkit 1.19.1 (`nvidia-ctk --version`) | `[verified 2026-12-03]` |
+| Python | 3.12.3 (`python3 --version`) | `[verified 2026-12-03]` |
+| Power mode | `MAXN_SUPER` (nvpmodel id 2; ids 0 and 1 are 15W and 25W) | `[verified 2026-12-03]` from `/var/lib/nvpmodel/status`; recorded per result |
 
 ## Pipeline components
 
