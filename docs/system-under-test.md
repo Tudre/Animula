@@ -8,7 +8,7 @@ not yet checked).
 
 - NVIDIA Jetson Orin Nano 8GB Developer Kit; 8 GB memory shared by CPU and GPU;
   Ampere GPU (`sm_87`). `[verified 2026-11-25]`
-- NVMe SSD storage. Model `[unverified]`.
+- NVMe SSD storage: KIOXIA KXG70ZNV512G, 512 GB. `[verified 2026-12-03]`
 
 ## Software
 
