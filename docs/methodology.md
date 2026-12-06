@@ -33,9 +33,9 @@
 |---|---|---|
 | date | 2026-12-03 | |
 | l4t | R39.2.2 | `head -1 /etc/nv_tegra_release` |
-| power_mode | (as reported) | `sudo nvpmodel -q` |
+| power_mode | MAXN_SUPER (id 2) | `/var/lib/nvpmodel/status` + `/etc/nvpmodel.conf` (no sudo), or `sudo nvpmodel -q` |
 | model | file name + quantization + source | |
-| binary | e.g. llama.cpp commit hash | `git -C <src> rev-parse --short HEAD` |
+| binary | llama.cpp commit hash or pinned Docker image digest | `git -C <src> rev-parse --short HEAD` or `docker inspect --format '{{index .RepoDigests 0}}' <image>` |
 | other_load | none | what else was running |
 
 Results are only comparable when L4T version and power mode match.

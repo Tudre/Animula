@@ -1,5 +1,5 @@
 # Models and compiled engines: large and re-downloadable. Record where they come
-# from in docs/knowledge/pipeline.md instead of committing them.
+# from in docs/system-under-test.md and benchmarks/results/ instead of committing them.
 *.gguf
 *.onnx
 *.engine
