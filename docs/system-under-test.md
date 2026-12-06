@@ -17,11 +17,9 @@ not yet checked).
 | JetPack | 7.2.x | `[verified 2026-11-25]` |
 | L4T | R39.2.2 | `[verified 2026-11-25]` |
 | CUDA | 13.2 (`nvcc` V13.2.86) | `[verified 2026-11-25]` |
-| Ubuntu | 24.04.5 LTS (`lsb_release -ds`) | `[verified 2026-12-03]` |
-| Kernel | 6.8.12-1029-tegra (`uname -r`) | `[verified 2026-12-03]` |
-| TensorRT | TBD (JetPack 7.2 release notes list 10.16.x; installed package under verification) | `[unverified]` |
-| cuDNN | 9.20.0.46 (`libcudnn9-cuda-13`) | `[verified 2026-12-03]` |
-| Docker & NVIDIA runtime | Docker 29.10.1 (`default-runtime: nvidia`), NVIDIA Container Toolkit 1.19.1 (`nvidia-ctk --version`) | `[verified 2026-12-03]` |
+| Ubuntu | 24.04.5 LTS | `[verified 2026-12-06]` |
+| TensorRT | 11.4.1.31-1+cuda13.4 | `[verified 2026-12-06]` |
+| Docker NVIDIA runtime | NVIDIA Container Toolkit 1.19.1 (`nvidia-ctk --version`) | `[verified 2026-12-03]` |
 | Python | 3.12.3 (`python3 --version`) | `[verified 2026-12-03]` |
 | Power mode | `MAXN_SUPER` (nvpmodel id 2; ids 0 and 1 are 15W and 25W) | `[verified 2026-12-03]` from `/var/lib/nvpmodel/status`; recorded per result |
 
