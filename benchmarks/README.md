@@ -14,5 +14,14 @@ benchmarks/
 ```
 
 Raw logs stay out of git because they can contain transcribed speech.
-Summary CSVs contain only timings, memory figures and the metadata fields listed
-in the methodology.
+`results/` holds formal benchmark summaries only (timings, memory figures,
+quality/safety counts where applicable, and the metadata fields listed in
+`docs/methodology.md`); exploratory runs stay out of `results/`.
+
+Formal results record `protocol_version` (currently `2` in
+`docs/methodology.md`). Existing `2026-12-03` and `2026-12-06` CSVs are
+grandfathered under `protocol_version: 1` without backfilling unmeasured
+fields. Note: the current `llm-decode/` collector (`run.py` / `analyze.py`)
+still implements `v1` and will be upgraded to `v2` (pre-launch monitoring,
+explicit turn failure accounting, thermal/clock telemetry, and loopback-only
+serving) before the next formal run.

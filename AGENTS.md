@@ -8,10 +8,14 @@ visible to anyone and effectively permanent.
 
 ## What this project is
 
-Animula is an on-device, privacy-first voice assistant on an NVIDIA Jetson Orin
-Nano 8GB (VAD → ASR → LLM → TTS). Sovereignty is architectural: audio and
-transcripts must have no network path off the device. Do not add code that sends
-audio, transcripts or user data to any external service.
+Animula is an on-device, local-first voice assistant on an NVIDIA Jetson Orin
+Nano 8GB. Sovereignty and action safety are defined canonically in
+`docs/methodology.md` (Principles 1–2): audio and reversible representations
+of audio never leave the device, the default voice loop works 100% offline,
+all outbound egress (including extensions and subprocesses) crosses an
+independently enforced, default-deny boundary scoped to destination,
+operation, permitted data fields, and purpose, and no code may add silent or
+unapproved network paths.
 
 When you show the human owner (Tudor) a command, say what it does and why.
 
@@ -61,10 +65,16 @@ explicitly asks for a specific piece to be published.
 
 ## Engineering rules
 
-- **Profile before optimizing.** No component swap without measurements showing
-  that component is the bottleneck.
+- **Explore freely; validate before promoting.** Spikes and prototypes are
+  welcome when labelled exploratory and kept off the working baseline. Profile
+  before optimizing for speed, and validate replacements against the baseline
+  (speed, memory, and quality/reliability) before promoting them.
 - **Performance claims need a result file** in `benchmarks/results/`, recorded as
   in `docs/methodology.md`, including JetPack/L4T version and power mode.
+- **Methodology changes are proposed, never silently applied.** Agents are
+  encouraged to propose methodology improvements via PR when real work exposes
+  friction or gaps; Tudor approves all changes (and changes to Product &
+  Architectural Invariants require an ADR).
 - Label hypotheses as hypotheses.
 
 ## Commits

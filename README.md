@@ -2,11 +2,17 @@
 
 An on-device, privacy-first voice assistant for the NVIDIA Jetson Orin Nano 8GB.
 
-Speech goes in, speech comes out, and nothing leaves the device: voice activity
-detection, speech recognition, the language model and speech synthesis all run
-locally. The privacy claim is meant to be **architectural and auditable**:
-there is no network path for audio or transcripts to leave the device. This repo
-is public so that claim can be checked.
+Speech goes in, speech comes out, and the core voice loop is designed to run
+locally: voice activity detection, speech recognition, the language model, and
+speech synthesis run on-device so the default assistant works 100% offline.
+The sovereignty guarantee is **local-first, architectural, and auditable**
+(defined canonically in `docs/methodology.md`): audio and reversible
+representations of audio never leave the device, outbound egress is
+default-deny, and any external escalation must pass through an independently
+enforced, scoped, auditable boundary with user approval or an explicit
+user-configured allowlist. These guarantees are verified on-device as the
+JetPack 7 pipeline is rebuilt; this repo is public so the code and boundaries
+can be audited.
 
 ## Status
 
