@@ -21,7 +21,28 @@ quality/safety counts where applicable, and the metadata fields listed in
 Formal results record `protocol_version` (currently `2` in
 `docs/methodology.md`). Existing `2026-12-03` and `2026-12-06` CSVs are
 grandfathered under `protocol_version: 1` without backfilling unmeasured
-fields. Note: the current `llm-decode/` collector (`run.py` / `analyze.py`)
-still implements `v1` and will be upgraded to `v2` (pre-launch monitoring,
-explicit turn failure accounting, thermal/clock telemetry, and loopback-only
-serving) before the next formal run.
+fields. Note: the `llm-decode/` collector and analyzer implement
+`protocol_version: 2` (explicit per-turn terminal status and failure
+accounting, `run_start` / `telemetry` / `run_end` events, MiB memory fields,
+thermal and throttle telemetry). `analyze.py` still reads legacy `v1` JSONL
+streams (`mem`, `response_done`, no `protocol_version`), but never reports them
+as `completed` because they carry no `run_end`.
+
+## Checks (CPU-only)
+
+Synthetic tests cover the protocol rules without loading a model: missing
+terminal events, missing timings (kept `null`, never `0`), warmup failure
+visibility, output-sanity flags, the unsafe-execution safety gate, and CSV
+validation (committed `v1` results stay valid; `v2` results are strict; raw
+prompt / response / transcript / audio columns are rejected). They need only
+Python 3 and `numpy`:
+
+```bash
+python3 -m unittest discover -s benchmarks/tests -v
+```
+
+Validate result CSVs directly:
+
+```bash
+python3 benchmarks/llm-decode/analyze.py --validate benchmarks/results/*.csv
+```
