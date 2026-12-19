@@ -1,0 +1,12 @@
+{
+  "batch_size": 1,
+  "temperature": 0.0,
+  "top_k": 1,
+  "max_generate_length": 8,
+  "apply_chat_template": false,
+  "num_logprobs": 10,
+  "requests": [
+    {"messages": [{"role": "user", "content": "The capital of France is"}]},
+    {"messages": [{"role": "user", "content": "The capital of Japan is"}]}
+  ]
+}
