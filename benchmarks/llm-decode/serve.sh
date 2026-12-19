@@ -24,6 +24,9 @@ NEMO_Q4=nemotron-bolt/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf
 DFLASH=nemotron-bolt/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf
 NANB_Q4=nanbeige/Nanbeige4.1-3B.Q4_K_M.gguf
 NANB_Q8=nanbeige/Nanbeige4.1-3B.Q8_0.gguf
+NANB43_Q4=nanbeige/Nanbeige4.3-3B-Q4_K_M.gguf
+NANB43_Q6=nanbeige/Nanbeige4.3-3B-Q6_K.gguf
+QWEN35_Q4=qwen3.5/Qwen3.5-4B-Q4_K_M.gguf
 DRAFT=(--spec-draft-model "/models/$DFLASH" --spec-type draft-dflash
        --spec-draft-n-max 7 --spec-draft-ngl 999 -ctkd q8_0 -ctvd q8_0)
 
@@ -34,17 +37,21 @@ case "${1:-}" in
   nemotron-q4-dflash) ARGS=(-m "/models/$NEMO_Q4" "${DRAFT[@]}") ;;
   nanbeige-q4)        ARGS=(-m "/models/$NANB_Q4") ;;
   nanbeige-q8)        ARGS=(-m "/models/$NANB_Q8") ;;
+  # Log layer placement and prompt reuse for the matched comparison.
+  nanbeige43-q4)      ARGS=(-m "/models/$NANB43_Q4" -lv 4) ;;
+  nanbeige43-q6)      ARGS=(-m "/models/$NANB43_Q6" -lv 4) ;;
+  qwen35-q4)          ARGS=(-m "/models/$QWEN35_Q4" -lv 4) ;;
   stop) docker rm -f "$NAME" >/dev/null 2>&1 || true; exit 0 ;;
-  *) echo "usage: $0 {nemotron-q3|nemotron-q3-dflash|nemotron-q4|nemotron-q4-dflash|nanbeige-q4|nanbeige-q8|stop}" >&2; exit 2 ;;
+  *) echo "usage: $0 {nemotron-q3|nemotron-q3-dflash|nemotron-q4|nemotron-q4-dflash|nanbeige-q4|nanbeige-q8|nanbeige43-q4|nanbeige43-q6|qwen35-q4|stop}" >&2; exit 2 ;;
 esac
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+# Let Docker reject a name collision instead of removing an existing server.
 # NVIDIA_DISABLE_REQUIRE=1: the image is built on CUDA 13.4 and declares
 # cuda>=13.4, but JetPack 7.2 ships a CUDA 13.2 driver. Without this the NVIDIA
 # container runtime refuses to start it; with it, CUDA minor-version
 # compatibility lets it run.
 docker run -d --name "$NAME" --runtime nvidia -e NVIDIA_DISABLE_REQUIRE=1 \
-  -p 8000:8080 -v "$MODELS_DIR:/models:ro" \
+  -p 127.0.0.1:8000:8080 -v "$MODELS_DIR:/models:ro" \
   "$IMAGE" "${ARGS[@]}" "${COMMON[@]}" >/dev/null
 
 for _ in $(seq 1 100); do

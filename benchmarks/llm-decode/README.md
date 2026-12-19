@@ -30,7 +30,13 @@ python3 benchmarks/llm-decode/analyze.py benchmarks/raw/*.jsonl \
   --out benchmarks/results/YYYY-MM-DD-llm-decode-<desc>.csv
 ```
 
-`analyze.py` needs `numpy`.
+`analyze.py` needs `numpy`. For the December 19 runs, use the configuration
+names below and copy the corresponding CSV fields into `--model`,
+`--model-source`, `--binary` and `--server-args`. Record current load with
+`--other-load` and use a separate JSONL file per configuration.
+
+The Docker port is bound to loopback. Starting a second configuration while
+the named container exists fails. Stop your own server before switching.
 
 ## What the columns mean
 
@@ -44,6 +50,11 @@ python3 benchmarks/llm-decode/analyze.py benchmarks/raw/*.jsonl \
 | `peak_mem_used_mb` | `/proc/meminfo`, every 0.5 s | Max of MemTotal − MemAvailable over the run, whole system. |
 | `peak_swap_used_mb` | `/proc/meminfo` | Max swap in use over the run, whole system. |
 | `turns_hit_max_tokens` | finish reason | Turns cut off at `max_tokens` (256). |
+| `turns_with_content` | streamed deltas | Turns with non-whitespace text in the content channel. |
+| `turns_with_reasoning` | streamed deltas | Turns with nonempty `reasoning_content` or literal `<think>` or `</think>` tags in content. |
+
+The two stream counts can overlap. They are blank for older runs without
+these flags. They cannot detect unmarked reasoning or measure answer quality.
 
 `power_mode` is read from `/var/lib/nvpmodel/status` and named from
 `/etc/nvpmodel.conf`, because the benchmark runs without sudo.
@@ -61,6 +72,9 @@ models fit in 8 GB.
 | `nemotron-q3-dflash`, `nemotron-q4-dflash` | as above, plus draft model `Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` (0.74 GB) | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash` | OpenMDW-1.1 |
 | `nanbeige-q4` | `Nanbeige4.1-3B.Q4_K_M.gguf` (2.44 GB) | `mradermacher/Nanbeige4.1-3B-GGUF` | Apache-2.0 |
 | `nanbeige-q8` | `Nanbeige4.1-3B.Q8_0.gguf` (4.18 GB) | same | Apache-2.0 |
+| `nanbeige43-q4` | `nanbeige/Nanbeige4.3-3B-Q4_K_M.gguf` (2.79 GB) | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f) | Apache-2.0 |
+| `nanbeige43-q6` | `nanbeige/Nanbeige4.3-3B-Q6_K.gguf` (3.72 GB) | same | Apache-2.0 |
+| `qwen35-q4` | `qwen3.5/Qwen3.5-4B-Q4_K_M.gguf` (2.74 GB) | [unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) | Apache-2.0 |
 
 The DFlash configurations add `--spec-type draft-dflash --spec-draft-n-max 7`
 with an 8-bit draft KV cache (`-ctkd q8_0 -ctvd q8_0`).
@@ -84,6 +98,31 @@ with an 8-bit draft KV cache (`-ctkd q8_0 -ctvd q8_0`).
   community conversions, not the original publishers' releases.
 
 ## Results
+
+### 2026-12-19 — [Nanbeige4.3-3B and Qwen3.5-4B](../results/2026-12-19-llm-decode-nanbeige43-vs-qwen35.csv)
+
+JetPack 7.2, L4T R39.2.2, `MAXN_SUPER`. One run each, in order
+`nanbeige43-q4`, `qwen35-q4`, `nanbeige43-q6`. Each used the common flags
+plus `-lv 4` to verify GPU offload and prefix reuse. The first request was
+dropped. All 23 remaining requests per model reused cached tokens, returned
+content and stopped normally. None emitted detected reasoning with
+`enable_thinking: false`.
+
+| Config | TTFT p50 / p90 (ms) | Decode p50 (tok/s) | Mean tokens | Full reply p50 / p90 (s) | Peak RAM / swap (MiB) |
+|---|---:|---:|---:|---:|---:|
+| `qwen35-q4` | 232 / 365 | 15.38 | 35.3 | 2.60 / 3.58 | 5,934 / 602 |
+| `nanbeige43-q4` | 179 / 194 | 10.86 | 53.0 | 5.53 / 6.56 | 5,284 / 519 |
+| `nanbeige43-q6` | 179 / 198 | 8.87 | 54.3 | 6.05 / 8.05 | 6,138 / 579 |
+
+Both Nanbeige builds started sooner and finished later than Qwen. They
+generated more tokens on average and decoded more slowly. Token counts
+depend on the tokenizer. The [4.3 configuration](https://huggingface.co/Nanbeige/Nanbeige4.3-3B/blob/main/config.json)
+specifies two passes through 22 shared layers. The server reported 44
+transformer layers. This test does not isolate the cost of looping.
+
+The CSV includes p99, which is sensitive to a single long reply at this
+sample size. Peak memory includes other processes and the warm-up turn.
+Time to first audio and answer quality were outside this test.
 
 ### 2026-12-03 — `results/2026-12-03-llm-decode-nemotron-nanbeige-dflash.csv`
 
