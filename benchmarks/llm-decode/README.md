@@ -209,7 +209,109 @@ truncation in the b13499 server log. Keep failed runs in the CSV and check
 `capacity_check` before comparing timings. There is no latency cutoff
 for a pass beyond request timeouts.
 
+## Standalone TensorRT and llama.cpp Q4 (protocol v2, component)
+
+Start with the [standalone port](../nanbeige-edge/README.md#reproduce-the-standalone-check)
+through its reference check. Keep `OUT` pointing to the directory containing
+`build1/` and `int4/`. Use the same Edge-LLM Python environment and plugin
+path. The loopback wrapper supplies the prebuilt bundle to the v0.12.1
+server in-process. It refuses speculative bundles. Stage the pinned b13499
+image from the DFlash2 instructions above and the official
+[Q4_K_M GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/tree/fe50591c889c2beeb957f0bc39a9bec23783846f)
+in `$MODELS_DIR/nanbeige/` (default `~/models/nanbeige/`). No draft is used.
+
+From this directory, run on an idle MAXN_SUPER device with port 8000 free.
+The lock serializes GPU work. Check available memory before each load and
+use a fresh results directory. The optional `--audit` argument takes a path
+to the Jetson memory audit script for an extra loaded snapshot. Set the load
+description to match the actual host.
+
+```bash
+set -eu
+: "${OUT:?set OUT to the port directory}"
+export HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+results=../raw/nanbeige43-standalone
+mkdir -p "$results"
+(
+  flock -n 9
+  for name in q4-before edge q4-after edge-repeat q4-final; do
+    trim=()
+    case "$name" in
+      edge-repeat) label=edge; trim=(--trim-client) ;;
+      q4-final) label=q4-after; trim=(--trim-client) ;;
+      *) label=$name ;;
+    esac
+    free -h
+    python3 standalone.py "$label" "${trim[@]}" --port-dir "$OUT" --other-load "idle" \
+      --out "$results/$name.jsonl"
+  done
+) 9>/tmp/inference-hillclimb.lock
+python3 analyze_dflash2.py "$results"/{q4-before,edge,q4-after,edge-repeat,q4-final}.jsonl \
+  --out "$results/summary.csv"
+```
+
+For the repeat and final control, `--trim-client` lets glibc return unused
+client allocations after loading the tokenizer, before checking memory.
+It leaves the server and the memory thresholds unchanged.
+
+Both servers receive identical token IDs for the 24 non-thinking prompts
+(79–92 input tokens), greedy decoding, a 256-token limit, one slot and
+2,048 FP16 KV positions. Reuse is disabled on every request. The client
+measures time to first nonempty text (TTFT), gaps between text chunks and
+request time through stream completion. It re-tokenizes visible text with
+one tokenizer and divides the visible token count minus one by the time
+between first and last text chunks. This estimates delivered decode speed.
+Chunk boundaries can differ from token boundaries. The earlier DFlash2
+table uses server timings and prefix reuse. Separate prefill rates are
+blank here because the servers lack a common prefill timer.
+
 ## Results
+
+### 2026-12-19 — [Standalone Nanbeige4.3-3B on TensorRT and llama.cpp Q4](../results/2026-12-19-llm-decode-nanbeige43-standalone.csv)
+
+**TensorRT delivered about 69% more visible tokens per second.** On
+the Jetson Orin Nano 8 GB (JetPack 7.2, L4T R39.2.2, MAXN_SUPER), the
+custom Edge-LLM v0.12.1 engine used round-to-nearest INT4 in groups
+of 128. The llama.cpp b13499 control used Q4_K_M. Both allocated
+352 MiB for a 44-layer FP16 cache. This comparison includes differences
+in quantization, serving stack and runtime.
+
+Each row shows medians over 23 requests to a warm server with an empty
+prompt cache. Startup is wall time to the first successful health poll
+(about one-second polling resolution). Turn zero is separate in the CSV.
+The CSV also includes p90 and descriptive p99. RAM is the sampled peak
+of system-wide `MemTotal − MemAvailable` at 0.5 s intervals. Per-process
+GPU residency was unavailable.
+
+| Run | Decode (tok/s) | TTFT (ms) | Full reply (s) | Startup (s) | Peak RAM (MiB) | Added swap (MiB) | OC3 increase |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q4 first | 11.40 | 258.0 | 4.82 | 7.47 | 5,138 | 0.8 | 23 |
+| TensorRT | 19.27 | 165.2 | 3.02 | 13.15 | 5,707 | 66.9 | 471 |
+| Q4 middle | 11.41 | 258.0 | 4.82 | 6.24 | 5,164 | 0.2 | 19 |
+| TensorRT repeat | 19.22 | 165.5 | 3.03 | 13.17 | 5,637 | 64.5 | 277 |
+| Q4 final | 11.40 | 257.8 | 4.82 | 6.29 | 5,020 | 0.5 | 6 |
+
+A roughly 2 h 21 min break preceded the middle control. The last three
+runs form a closely spaced Q4 → TensorRT → Q4 comparison. One preflight
+before the repeat refused to load the model due to insufficient headroom.
+Releasing unused client allocations let the repeat and final control run
+with the same memory limits.
+
+All 120 streams stopped normally and reported zero cached tokens.
+Each run passed the three factual marker checks. Each backend reproduced
+its own 23 steady-state replies exactly, but only 1 of 23 matched across
+backends. `greedy_matches` compares against the first Q4 run and
+`repeat_matches` compares against the first run of the same backend.
+TensorRT finished sooner on all 23 counted prompts in each comparison
+with adjacent controls. Median visible output length was 55 tokens for
+TensorRT and 52 for Q4 (means of 49.9 and 55.7 respectively).
+Reply length and content affect completion time. These checks leave
+general answer quality and fidelity to BF16 open.
+
+The faster deployment took longer to load, used more shared memory and
+registered more OC3 overcurrent events. Counters give no throttle
+duration or energy measurement. These short, single-request tests leave
+long-context behavior and voice pipeline residency untested.
 
 ### 2026-12-19 — [Nanbeige4.3-3B Q4_K_M + DFlash2 context](../results/2026-12-19-llm-decode-nanbeige43-context.csv)
 

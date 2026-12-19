@@ -74,7 +74,9 @@ python3 reference.py "$OUT/int4" "$OUT/run1.json"
 All 16 top choices agreed. Fifteen steps shared all ten top candidates
 and the other shared nine. The script requires the same top choice and
 at least eight common candidates per step. This tiny raw-completion
-check leaves conversational quality, long context and speed unverified.
+check leaves conversational quality and long context open. See the
+[standalone serving comparison](../llm-decode/README.md#standalone-tensorrt-and-llamacpp-q4-protocol-v2-component)
+for measured latency and memory against llama.cpp Q4_K_M.
 
 ## Paired build only
 
