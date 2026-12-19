@@ -96,6 +96,10 @@ with an 8-bit draft KV cache (`-ctkd q8_0 -ctvd q8_0`).
   `nemotron-q4-dflash` does not fit at all (`failed to load draft model`).
 - **Third-party quantizations.** The Unsloth and mradermacher files are
   community conversions, not the original publishers' releases.
+- **Prompt caching (`llama-server`).** The system prompt must be byte-identical
+  and come first in every request, otherwise prompt caching silently misses.
+  Verify cache hits in verbose `llama-server` logs (see `docs/methodology.md` →
+  Prefix-cache hygiene).
 
 ## Results
 
