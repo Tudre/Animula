@@ -92,7 +92,7 @@ def sample_memory(rec, stop):
         stop.wait(0.5)
 
 
-def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
+def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=None):
     body = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -133,6 +133,8 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
                     rec.write("first_token", turn=turn)
                     got_first = True
                 content = delta.get("content") or ""
+                if observe and content:
+                    observe(content)
                 has_content |= bool(content.strip())
                 # Some templates put reasoning tags in the content stream.
                 # Keep just enough overlap to detect tags split across chunks.
@@ -143,8 +145,10 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
                 tail = window[-7:]
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
-    rec.write("response_done", turn=turn, finish_reason=finish, timings=timings,
-              has_content=has_content, has_reasoning=has_reasoning)
+    result = dict(finish_reason=finish, timings=timings, has_content=has_content,
+                  has_reasoning=has_reasoning)
+    rec.write("response_done", turn=turn, **result)
+    return result
 
 
 def main():

@@ -11,7 +11,7 @@ system prompt, temperature 0, streamed output. Method: `docs/methodology.md`.
 | `analyze.py` | Reads JSONL, drops the first turn, writes one CSV row per run with p50/p90/p99. |
 | `prompts.txt`, `system_prompt.txt` | The fixed prompt set and system prompt. |
 
-## Running it
+## Original collector (protocol v1)
 
 ```bash
 # 1. Start one configuration (model files under $MODELS_DIR, see below)
@@ -101,7 +101,108 @@ with an 8-bit draft KV cache (`-ctkd q8_0 -ctvd q8_0`).
   Verify cache hits in verbose `llama-server` logs (see `docs/methodology.md` →
   Prefix-cache hygiene).
 
+## Nanbeige4.3 with DFlash2 (protocol v2, component)
+
+`dflash2.py` launches the pinned Linux ARM64 CUDA 13 server (b13499,
+commit `79513e8fbb9d1d668b5d5f085789576aa077b061`) for one run. The old
+b11459 server supports a different draft algorithm. The two controls and
+the candidate use the same image, target weights, one slot, 2,048 context,
+FP16 KV, Flash Attention on, 512 batch, 128 microbatch and full GPU offload.
+Only the candidate adds the official [DFlash2 Q4_K_M draft](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/tree/45d094369a6b9a069431a3b2dd83dcb8bd4d32fc).
+It proposes seven tokens alongside the anchor, matching the trained block
+size of eight. Keep all three GGUF files in `$MODELS_DIR/nanbeige/`,
+defaulting to `~/models/nanbeige/`. The exact revisions are in the CSV.
+
+The default Q6 DFlash2 run timed out in a host prompt cache update and
+made the device unresponsive for several minutes. The example uses the
+follow-up Q6 configurations with `--cache-ram 0` to disable host prompt
+snapshots. Active-slot prefix reuse still works. The follow-up added a low-swap guard
+(less than 750 MiB free), now applied to all configurations. The original Q6 labels omit `-ram0`.
+
+From this directory on an idle Orin Nano, pull the pinned image once,
+then collect each triplet under a shared lock. The example checks available
+memory before each launch and stops the sequence on error. Update the load
+description to match the host. Use a fresh output directory on each repeat.
+
+```bash
+set -eu
+docker pull ghcr.io/ggml-org/llama.cpp@sha256:48b1b70584dddab6823b23d9cb7c1dc6ecf4559ba44d30ae6fc623bf6009e4f3
+out=../raw/nanbeige43-dflash2
+mkdir -p "$out"
+(
+  flock -n 9
+  for target in q4 q6-ram0; do
+    for phase in before dflash2 after; do
+      free -h
+      label="$target-$phase"
+      python3 dflash2.py "$label" --other-load "idle host" --out "$out/$label.jsonl"
+    done
+  done
+) 9>/tmp/inference-hillclimb.lock
+python3 analyze_dflash2.py "$out"/q{4,6-ram0}-{before,dflash2,after}.jsonl --out "$out/summary.csv"
+```
+
+The collector samples system memory, server PSS when readable, temperatures,
+clock rates, OC events and power mode from before launch through shutdown
+at nominal 0.5 s intervals. The throttle indicator
+uses rising OC counters on this Jetson with overcurrent throttling enabled.
+The duration of throttling is unknown. A 7,100 MiB guard aborts collection on memory
+pressure. The runner requests graceful shutdown with SIGTERM. Memory peaks include startup and the
+two post-run probes. Thermal and clock fields show minimum, maximum and final
+readings (millidegrees Celsius, CPU kHz, GPU/EMC Hz). GPU allocation data
+is blank if the driver does not expose residency. PSS overlaps system RAM.
+
+- Cold turn 0 is reported separately. Warm percentiles use successful turns.
+  The partial prefill rate covers only the uncached suffix. ICL is the time
+  between content-bearing stream chunks. The server supplies token counts.
+- Draft acceptance pools accepted and proposed tokens across counted turns.
+  Greedy matches compare exact UTF-8 reply digests with the first plain run
+  of that target. Digests stay local. Empty replies, reasoning, repeated
+  spans and abnormal stops fail a turn. Three simple markers check for
+  eight minutes, three teaspoons and Canberra on the relevant prompts.
+  These checks do not grade overall answer quality.
+- Separate synthetic retrieval requests place a six-digit code near the
+  middle at half and near-full context. The CSV gives the actual prompt
+  lengths and exact match flags. Neither probe contributes to latency
+  percentiles. With 23 warm replies, p99 is descriptive.
+
 ## Results
+
+### 2026-12-19 — [DFlash2 component benchmark, protocol v2](../results/2026-12-19-llm-decode-nanbeige43-dflash2.csv)
+
+JetPack 7.2, L4T R39.2.2, MAXN_SUPER. Each row compares a fresh plain run,
+DFlash2, and a second plain run on b13499. All 216 timed requests stopped
+normally with nonempty content, no detected reasoning or loops, and all
+three factual markers per run. Each median below uses 23 warm turns.
+Every warm request partially reused the prefix. Match counts compare
+DFlash2 with the first control. Both controls in each group matched 23/23.
+
+| Target and host cache | Decode before / draft / after (tok/s) | First token (ms) | Full reply (s) | Draft accepted | Replies matched |
+|---|---:|---:|---:|---:|---:|
+| Q4 default | 11.39 / 22.79 / 11.40 | 143 / 146 / 140 | 4.71 / 2.46 / 4.69 | 599/4,088 | 15/23 |
+| Q6 default, failed retrieval | 10.12 / 17.02 / 10.12 | 168 / 222 / 168 | 6.19 / 3.68 / 6.18 | 703/4,396 | 11/23 |
+| Q6 host cache off | 10.12 / 17.83 / 10.12 | 135 / 140 / 135 | 6.16 / 2.83 / 6.15 | 702/4,445 | 10/23 |
+
+- Q4 emitted about 2.03 tokens per verification including the anchor.
+  It finished sooner on all 23 prompts. Even among the 15 identical replies,
+  median completion fell from 4.38 to 2.46 seconds. The differing replies
+  prevent a claim of greedy equivalence. These checks cannot determine
+  whether different wording changed quality.
+- Default Q6 with the draft completed the timed turns and 1,012-token
+  probe, then timed out waiting for the near-full probe. The server logged
+  a 414 s prompt-cache update. Docker inspection also timed out. A direct
+  SIGTERM to the verified server led to exit 0. Telemetry ended before
+  final cleanup, so peaks are observed lower bounds. The second plain
+  control ran after recovery. The separate Q6 triplet without host prompt
+  snapshots passed both probes on all three runs. Peak swap in the draft
+  run fell from 1,571 to 990 MiB. One pass cannot establish long-term stability.
+- All runs recorded OC3 events with throttling enabled. The
+  [Jetson power guide](https://docs.nvidia.com/jetson/archives/r39.2/DeveloperGuide/SD/PlatformPowerAndPerformance/JetsonOrinNanoSeriesJetsonOrinNxSeriesAndJetsonAgxOrinSeries.html)
+  identifies OC3 as instantaneous overcurrent. Q4 registered 27 / 5,309 / 45
+  events over the three sampled intervals. These counts do not establish
+  throttle duration. No clocks or power limits were changed.
+- These results apply to the LLM alone. The earlier b11459 comparison below
+  used protocol v1 and a different runtime. It is not a DFlash2 control.
 
 ### 2026-12-19 — [Nanbeige4.3-3B and Qwen3.5-4B](../results/2026-12-19-llm-decode-nanbeige43-vs-qwen35.csv)
 
