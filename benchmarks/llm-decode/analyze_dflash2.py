@@ -2,9 +2,11 @@
 import argparse
 import csv
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import kv_context
 from analyze import PCTS, load, pct
 
 
@@ -21,7 +23,30 @@ def cache(timing):
     return "full" if timing.get("prompt_n") == 0 else "partial"
 
 
-def summarise(events, reference):
+def check_server_log(path, start):
+    """Cross-check the pinned server's actual allocations and released requests."""
+    if not path.is_file():
+        return None, "missing_server_log"
+    log = path.read_text(errors="replace")
+    caches = re.findall(
+        r"llama_kv_cache: size =\s*([\d.]+) MiB \(\s*(\d+) cells,\s*(\d+) layers,"
+        r".*?K \((\w+)\):.*?V \((\w+)\):", log)
+    expected = [(str(start["window"]), layers, start["kv"], start["kv"])
+                for layers in ("44", "5")]
+    if [c[1:] for c in caches] != expected:
+        return None, "kv_allocation_unverified"
+    size = sum(float(c[0]) for c in caches)
+    if any(f"offloaded {n}/{n} layers to GPU" not in log for n in (45, 6)):
+        return size, "gpu_offload_unverified"
+    released = re.findall(r"stop processing: .*?truncated = (\d+)", log)
+    if any(flag != "0" for flag in released):
+        return size, "truncated"
+    if len(released) != start["n_prompts"] + 1:
+        return size, "truncation_unverified"
+    return size, None
+
+
+def summarise(events, reference, server_log=None):
     start = events[0]
     by = defaultdict(list)
     for e in events:
@@ -149,6 +174,44 @@ def summarise(events, reference):
     for name, values in metrics.items():
         for q in PCTS:
             row[f"{name}_p{q}"] = pct(values, q)
+    if start.get("window"):
+        window = start["window"]
+        allocation, issue = (check_server_log(server_log, start) if server_log
+                             else (None, "missing_server_log"))
+        if issue:
+            warn.add(issue)
+        lengths = [e["prompt_tokens"] for e in terminal.values() if "prompt_tokens" in e]
+        probes = by["retrieval"]
+        half = probes[0] if probes else {}
+        full = probes[1] if len(probes) > 1 else {}
+        free_swap = [m["SwapFree"] / 1024 for m in mem if m["SwapTotal"]]
+        if half and not 0.47 * window <= half["tokens"] <= 0.51 * window:
+            warn.add("incorrect_half_fill")
+        if cold_tim.get("cache_n") != 0:
+            warn.add("cold_cache_unverified")
+        if any(not window * .98 <= n <= window - kv_context.LIMIT for n in lengths):
+            warn.add("incorrect_fill")
+        if {e.get("position") for e in terminal.values()} != set(range(len(kv_context.KEYS))):
+            warn.add("incomplete_coverage")
+        if (not avail or min(avail) < kv_context.MIN_AVAILABLE_MIB
+                or (free_swap and min(free_swap) < kv_context.MIN_SWAP_MIB)):
+            warn.add("insufficient_headroom")
+        if start["power_mode"] != end.get("power_mode") or (start["power_mode"] or {}).get("id") != 2:
+            warn.add("power_mode_drift")
+        # Overcurrent events are disclosed independently of retrieval capacity.
+        passed = (row["run_status"] == "completed" and half.get("exact")
+                  and full.get("exact") and len(warm) == 20 and len(lengths) == 21
+                  and not (warn - {"overcurrent_counter_changed"}))
+        row.update(window_tokens=window, kv_type=start["kv"], kv_total_mib=allocation,
+                   archive_seed=start["archive_seed"],
+                   half_exact=half.get("exact"), near_full_exact=full.get("exact"),
+                   min_prompt_tokens=min(lengths) if lengths else None,
+                   max_prompt_tokens=max(lengths) if lengths else None,
+                   min_swap_free_mib=round(min(free_swap), 1) if free_swap else None,
+                   capacity_check="pass" if passed else "fail",
+                   warnings=",".join(sorted(warn)) or "none")
+        if not passed:
+            row["run_status"] = "failed"
     return row
 
 
@@ -158,14 +221,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     runs = [load(path) for path in args.jsonl]
+    if len({bool(events[0].get("window")) for events in runs}) > 1:
+        parser.error("summarize context and spoken-prompt runs separately")
     refs = {events[0]["label"].rsplit("-", 1)[0]:
             {e["turn"]: e["digest"] for e in events if e["event"] == "terminal"
              and e["status"] == "succeeded"} for events in runs if events[0]["label"].endswith("-before")}
     rows = []
-    for events in runs:
+    for path, events in zip(args.jsonl, runs):
         label = events[0]["label"]
         ref = {} if label.endswith("-before") else refs.get(label.rsplit("-", 1)[0], {})
-        rows.append(summarise(events, ref))
+        rows.append(summarise(events, ref, path.with_suffix(".log")))
     with args.out.open("w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()

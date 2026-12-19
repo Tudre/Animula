@@ -11,6 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import kv_context
 import run
 
 HERE = Path(__file__).parent
@@ -38,7 +39,7 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True, timeout=90).strip()
 
 
-def snapshot(rec, pid):
+def snapshot(rec, pid, *, context=False):
     values = {k: run.read_first_line(p) for k, p in SENSORS.items()}
     proc = {}
     if pid:
@@ -69,8 +70,11 @@ def snapshot(rec, pid):
     rec.write("mem", **mem, mode=mode, sensors=values, **proc)
     if mode != "pmode:0002":
         return "power_mode_drift"
-    if mem["SwapTotal"] and mem["SwapFree"] < 750 * 1024:
+    swap_floor = kv_context.MIN_SWAP_MIB if context else 750
+    if mem["SwapTotal"] and mem["SwapFree"] < swap_floor * 1024:
         return "low_swap"
+    if context and mem["MemAvailable"] < kv_context.MIN_AVAILABLE_MIB * 1024:
+        return "low_memory"
     if max(mem["MemTotal"] - mem["MemAvailable"],
            proc.get("driver_kib", 0) + proc.get("RssAnon", 0)) > 7100 * 1024:
         return "memory_cap"
@@ -148,13 +152,21 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--other-load", required=True)
     p.add_argument("--audit", type=Path, help="Optional local Jetson memory audit script")
+    p.add_argument("--window", type=int, help="Run synthetic retrieval at this context size")
+    p.add_argument("--kv", choices=["q8_0", "q5_1", "q4_0"])
+    p.add_argument("--seed", type=int, default=743)
     a = p.parse_args()
+    if (a.window is not None) != (a.kv is not None):
+        p.error("--window and --kv must be used together")
+    if a.window is not None and (a.label != "q4-ram0-dflash2" or a.window < 4096
+                                 or a.window % 256):
+        p.error("use q4-ram0-dflash2 and a multiple of 256 >= 4096")
     if a.out.exists():
         p.error("output already exists")
     quant = "Q4_K_M" if a.label.startswith("q4") else "Q6_K"
     file = f"Nanbeige4.3-3B-{quant}.gguf"
     model, source = file, TARGET
-    args = ["-c", "2048", "-np", "1", "-ngl", "999", "-ub", "128", "-b", "512",
+    args = ["-c", str(a.window or 2048), "-np", "1", "-ngl", "999", "-ub", "128", "-b", "512",
             "--jinja", "-lv", "4", "-fa", "on"]
     if "-ram0-" in a.label:
         args += ["--cache-ram", "0"]
@@ -165,6 +177,11 @@ def main():
         source += " + " + DRAFT
     system = (HERE / "system_prompt.txt").read_text().strip()
     prompts = [s.strip() for s in (HERE / "prompts.txt").read_text().splitlines() if s.strip()]
+    if a.window:
+        args += ["--no-context-shift", "--fit", "off", "-ctk", a.kv, "-ctv", a.kv,
+                 "-ctkd", a.kv, "-ctvd", a.kv]
+        prompts = kv_context.KEYS
+        a.label = f"q4-dflash2-{a.kv}-{a.window}-{a.seed}"
     folder = Path(os.getenv("MODELS_DIR", Path.home() / "models")) / "nanbeige"
     if docker("ps", "-q") or run.read_first_line(SENSORS["gpu_load"]) != "0":
         p.error("expected idle GPU and no running containers")
@@ -178,22 +195,25 @@ def main():
               date=run.date.today().isoformat(), model=model, model_source=source,
               binary=IMAGE, server_args=" ".join(args), other_load=a.other_load,
               l4t=run.read_first_line("/etc/nv_tegra_release"), power_mode=run.power_mode(),
-              temperature=0, max_tokens=256, n_prompts=len(prompts))
+              temperature=0, max_tokens=kv_context.LIMIT if a.window else 256,
+              window=a.window, kv=a.kv, archive_seed=a.seed if a.window else None,
+              n_prompts=len(prompts))
     stop, abort = threading.Event(), []
     pid = cid = None
 
     def sample():
         while not stop.wait(0.5):
-            reason = snapshot(rec, pid)
+            reason = snapshot(rec, pid, context=bool(a.window))
             if reason and not abort:
                 abort.append(reason)
 
     monitor = threading.Thread(target=sample)
-    error = snapshot(rec, None)
+    error = snapshot(rec, None, context=bool(a.window))
     monitor.start()
     attempted = 0
     try:
         if error:
+            abort.append(error)
             raise RuntimeError(error)
         rec.write("launch")
         cid = docker("run", "-d", "--pull=never", "--runtime", "nvidia",
@@ -211,17 +231,28 @@ def main():
             with a.out.with_suffix(".loaded.json").open("w") as out:
                 subprocess.run(["bash", a.audit, "--tegra-secs", "2"], stdout=out,
                                env={**os.environ, "PATH": "/usr/bin:/bin"}, check=True)
+        if a.window:
+            if abort:
+                raise RuntimeError(abort[0])
+            kv_context.half_check(rec, post, a.window, a.seed)
+            archive = kv_context.build(post, a.window, a.seed)
         for i, prompt in enumerate(prompts):
             if abort:
                 raise RuntimeError(abort[0])
             attempted += 1
             try:
-                check_turn(rec, i, system, prompt, abort)
+                if a.window:
+                    if not kv_context.lookup(rec, URL, i, archive, a.window, abort):
+                        abort.append("unexpected_fill_or_cache")
+                else:
+                    check_turn(rec, i, system, prompt, abort)
             except Exception as exc:
                 status = "timed_out" if isinstance(exc, TimeoutError) else "failed"
                 rec.write("terminal", turn=i, status=status, reasons=[type(exc).__name__])
                 raise
         rec.write("workload_end")
+        if a.window:
+            return
         for size, code in [(1024, "832751"), (2048, "419286")]:
             if abort:
                 raise RuntimeError(abort[0])
@@ -246,7 +277,7 @@ def main():
         finally:
             stop.set()
             monitor.join()
-            snapshot(rec, None)
+            snapshot(rec, None, context=bool(a.window))
             rec.write("run_end", power_mode=run.power_mode(), warnings=abort)
             rec.close()
 

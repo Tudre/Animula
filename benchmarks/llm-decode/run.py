@@ -92,7 +92,8 @@ def sample_memory(rec, stop):
         stop.wait(0.5)
 
 
-def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=None):
+def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=None,
+             cache_prompt=True, timeout=600):
     body = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -101,7 +102,7 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=
         "temperature": 0,
         "max_tokens": max_tokens,
         "stream": True,
-        "cache_prompt": True,
+        "cache_prompt": cache_prompt,
         "chat_template_kwargs": {"enable_thinking": False},
     }
     req = urllib.request.Request(
@@ -116,7 +117,7 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=
     tail = ""
     timings = None
     finish = None
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if not line.startswith("data:"):
