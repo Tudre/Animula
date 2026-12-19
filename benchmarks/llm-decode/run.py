@@ -9,7 +9,7 @@ Events written (one JSON object per line):
   run_start      metadata for the result file (see docs/methodology.md)
   request_sent   turn index and a monotonic timestamp
   first_token    first streamed token (answer or reasoning text)
-  response_done  timestamp, finish reason and llama-server's own timings
+  response_done  timestamp, finish reason, stream flags and server timings
   mem            /proc/meminfo values, sampled every 0.5 s during the run
   run_end
 
@@ -92,7 +92,7 @@ def sample_memory(rec, stop):
         stop.wait(0.5)
 
 
-def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
+def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens, *, observe=None):
     body = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -111,6 +111,9 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
     )
     rec.write("request_sent", turn=turn)
     got_first = False
+    has_content = False
+    has_reasoning = False
+    tail = ""
     timings = None
     finish = None
     with urllib.request.urlopen(req, timeout=600) as resp:
@@ -129,9 +132,23 @@ def one_turn(rec, endpoint, system_prompt, prompt, turn, max_tokens):
                 if not got_first and (delta.get("content") or delta.get("reasoning_content")):
                     rec.write("first_token", turn=turn)
                     got_first = True
+                content = delta.get("content") or ""
+                if observe and content:
+                    observe(content)
+                has_content |= bool(content.strip())
+                # Some templates put reasoning tags in the content stream.
+                # Keep just enough overlap to detect tags split across chunks.
+                window = tail + content
+                has_reasoning |= bool(delta.get("reasoning_content")) or (
+                    "<think>" in window or "</think>" in window
+                )
+                tail = window[-7:]
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
-    rec.write("response_done", turn=turn, finish_reason=finish, timings=timings)
+    result = dict(finish_reason=finish, timings=timings, has_content=has_content,
+                  has_reasoning=has_reasoning)
+    rec.write("response_done", turn=turn, **result)
+    return result
 
 
 def main():

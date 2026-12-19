@@ -81,6 +81,13 @@ def summarise(events):
     row["draft_acceptance"] = round(accepted / drafted, 3) if drafted else None
     row["peak_mem_used_mb"] = round(max(used_mb)) if used_mb else None
     row["peak_swap_used_mb"] = round(max(swap_mb)) if swap_mb else None
+    # Older event streams predate these flags. Leave unknown counts blank.
+    for channel in ("content", "reasoning"):
+        flag = f"has_{channel}"
+        row[f"turns_with_{channel}"] = (
+            sum(done[t][flag] for t in turns)
+            if turns and all(flag in done[t] for t in turns) else None
+        )
     return row
 
 
