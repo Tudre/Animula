@@ -166,7 +166,89 @@ is blank if the driver does not expose residency. PSS overlaps system RAM.
   lengths and exact match flags. Neither probe contributes to latency
   percentiles. With 23 warm replies, p99 is descriptive.
 
+### Quantized KV context test
+
+Use the same b13499 image and Q4_K_M target and draft above. This separate
+capacity test disables context shifting, automatic fitting and host snapshots.
+`--kv` sets K and V for **both** models. Use one window at a time on an
+idle host. Start small, check free memory and the previous run's headroom
+before increasing the window. The sampler flags a stop below 512 MiB
+available RAM or 850 MiB free swap on this device. A request already
+processing a prompt can continue until the next response or timeout.
+
+From this directory, this example checks memory, collects a 4,096-token
+run under the shared lock and summarizes the local event file. Use a new
+filename for every run and describe the actual background load.
+
+```bash
+set -eu
+out=../raw/nanbeige43-context
+mkdir -p "$out"
+free -h
+flock -n /tmp/inference-hillclimb.lock python3 dflash2.py q4-ram0-dflash2 \
+  --window 4096 --kv q8_0 --seed 743 --other-load "idle host" \
+  --out "$out/q8_0-4096-743.jsonl"
+python3 analyze_dflash2.py "$out"/*.jsonl --out "$out/summary.csv"
+```
+
+`kv_context.py` uses the server's chat template and tokenizer to place
+21 station identifiers throughout a synthetic document. It checks the
+middle record in a separate half-window document, then queries the middle
+of the full document with caching off. Cold TTFT measures this second
+prefill on a loaded server. The next 20 requests reuse the document and
+ask for the remaining records in a fixed permutation. Only these successful
+warm requests contribute to percentiles. The half-window probe is untimed.
+
+A pass requires all 22 exact answers after trimming whitespace, normal
+stops, no detected reasoning, active DFlash2, stable power mode, GPU
+activity and memory headroom. Full prompts must occupy at least 98% of
+the window with room for 32 output tokens. Warm requests must reuse at
+least 95% of the window. Keep the matching `.log` beside each `.jsonl`.
+The analyzer checks both KV allocations, GPU offload and the absence of
+truncation in the b13499 server log. Keep failed runs in the CSV and check
+`capacity_check` before comparing timings. There is no latency cutoff
+for a pass beyond request timeouts.
+
 ## Results
+
+### 2026-12-19 — [Nanbeige4.3-3B Q4_K_M + DFlash2 context](../results/2026-12-19-llm-decode-nanbeige43-context.csv)
+
+**23,552 tokens** was the largest window to pass the synthetic test twice
+on an idle Orin Nano 8 GB, JetPack 7.2, L4T R39.2.2, `MAXN_SUPER`. Both
+loads used `q4_0` for target and draft K and V. The combined KV buffers
+occupied 1,267.88 MiB. Both runs passed the 11,733-token probe and all
+21 lookups at 23,509 tokens, including 20 with 23,496 cached tokens.
+The remaining 43 slots include the 32-token reply budget.
+
+Rows follow execution order. Cold time is one uncached TTFT. Warm values
+are medians of 20 correct lookups per passing run. The exact count covers
+the near-full document only. Seed 744 used a fresh server and document.
+
+| Window | KV | Seed | Exact | Cold (s) | Warm TTFT (ms) | Warm tok/s | Min available RAM / free swap (MiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | q8_0 | 743 | 21/21 | 12.2 | 156 | 59.76 | 1,440 / 1,413 |
+| 8,192 | q8_0 | 743 | 21/21 | 27.7 | 217 | 50.59 | 1,294 / 1,309 |
+| 16,384 | q4_0 | 743 | 21/21 | 72.5 | 383 | 28.61 | 1,267 / 1,299 |
+| 16,384 | q5_1 | 743 | 20/21 | 73.1 | — | — | 1,183 / 1,023 |
+| 24,576 | q4_0 | 743 | 20/21 | 134.4 | — | — | 1,112 / 971 |
+| 26,624 | q4_0 | 743 | timeout | — | — | — | 1,140 / 1,098 |
+| 23,552 | q4_0 | 743 | 21/21 | 123.9 | 512 | 22.50 | 1,176 / 1,011 |
+| 23,552 | q4_0 | 744 | 21/21 | 129.8 | 514 | 22.48 | 1,177 / 1,018 |
+
+The two 20/21 runs missed the second record in document order. Each
+finished without truncation. At 26,624 the server allocated 1,433.25 MiB
+of KV, took 63.5 seconds to become ready and processed just 3,584 tokens
+in 87 seconds before the half-window request timed out at 90 seconds.
+No full prompt ran there. We skipped 32,768 given that slowdown and its
+estimated 1,764 MiB KV cost. Untested lengths and other inputs may behave
+differently. The GGUF's 524,288-token training context is separate from
+this device result.
+
+At 23,552, copying short identifiers yielded 98.6–99.6% draft acceptance.
+Do not extrapolate that decode rate to conversational answers. Both runs
+registered OC3 events (2,852 and 2,684 respectively), with unknown throttle
+duration. This test excludes other voice components and makes no claim
+about long-form reasoning or sustained operation.
 
 ### 2026-12-19 — [DFlash2 component benchmark, protocol v2](../results/2026-12-19-llm-decode-nanbeige43-dflash2.csv)
 
