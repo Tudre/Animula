@@ -1,0 +1,333 @@
+diff --git a/cpp/runtime/llmRankRuntime.cpp b/cpp/runtime/llmRankRuntime.cpp
+--- a/cpp/runtime/llmRankRuntime.cpp
++++ b/cpp/runtime/llmRankRuntime.cpp
+@@ -234,7 +234,8 @@
+         else
+         {
+             artifacts.draftWeights.load(
+-                engineRoot, draftConfig, stream, artifacts.draftCheckpointDir, artifacts.checkpointDir);
++                engineRoot, draftConfig, stream, artifacts.draftCheckpointDir, artifacts.checkpointDir,
++                std::nullopt, std::nullopt, {}, tensorParallelSize == 1 ? &artifacts.weights : nullptr);
+         }
+         artifacts.draftExecutor = decoder_utils::loadDraftEngine(engineRoot, artifacts.deployment, runtimeCache,
+             EngineRefitOptions{artifacts.draftWeights.takeRefitWeights(), stream});
+diff --git a/cpp/runtime/modelArtifacts.cpp b/cpp/runtime/modelArtifacts.cpp
+--- a/cpp/runtime/modelArtifacts.cpp
++++ b/cpp/runtime/modelArtifacts.cpp
+@@ -228,7 +228,7 @@
+         else
+         {
+             artifacts.draftWeights.load(engineDir, draftConfig, stream, artifacts.draftCheckpointDir,
+-                artifacts.checkpointDir, std::nullopt, std::nullopt, checkCancelled);
++                artifacts.checkpointDir, std::nullopt, std::nullopt, checkCancelled, &artifacts.weights);
+         }
+         artifacts.draftExecutor = decoder_utils::loadDraftEngine(engineDir, artifacts.deployment, runtimeCache,
+             EngineRefitOptions{artifacts.draftWeights.takeRefitWeights(), stream});
+diff --git a/cpp/runtime/state/externalWeightManager.cpp b/cpp/runtime/state/externalWeightManager.cpp
+--- a/cpp/runtime/state/externalWeightManager.cpp
++++ b/cpp/runtime/state/externalWeightManager.cpp
+@@ -30,6 +30,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdint>
++#include <cstdlib>
+ #include <fstream>
+ #include <iterator>
+ #include <limits>
+@@ -635,16 +636,24 @@
+     bool materialize{true};
+     bool refit{false};
+     bool prerequisiteForInput{false};
++    void* borrowed{nullptr};
+ };
+
+ class CheckpointBindingPlan
+ {
+ public:
+-    explicit CheckpointBindingPlan(Json const& bindings)
++    CheckpointBindingPlan(Json const& bindings, std::unordered_map<std::string, void*> const& borrowed)
+         : layouts(bindings.size())
+         , mBindings(bindings)
+     {
+         parseBindings();
++        for (auto const& [name, address] : borrowed)
++        {
++            auto& layout = layouts.at(bindingIndices.at(name));
++            layout.borrowed = address;
++            layout.materialize = false;
++            aliasedWeightBytes += layout.shape.volume() * utils::getTypeSize(layout.dtype);
++        }
+         assignPersistentOffsets(true);
+         assignPersistentOffsets(false);
+         resolveAliases();
+@@ -708,7 +717,11 @@
+             Json const& binding = bindings[bindingIndex];
+             BindingLayout const& layout = layouts[bindingIndex];
+             std::string const name = binding.at("engine_name").get<std::string>();
+-            if (layout.refit && layout.prerequisiteForInput && layout.materialize)
++            if (layout.borrowed)
++            {
++                preparedWeights.emplace_back(layout.borrowed, layout.shape, DeviceType::kGPU, layout.dtype, name);
++            }
++            else if (layout.refit && layout.prerequisiteForInput && layout.materialize)
+             {
+                 preparedWeights.emplace_back(layout.shape, DeviceType::kGPU, layout.dtype, name);
+             }
+@@ -769,7 +782,7 @@
+         for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+         {
+             Json const& binding = bindings[bindingIndex];
+-            if (layouts[bindingIndex].refit || binding.contains(kStorageAliasField)
++            if (layouts[bindingIndex].borrowed || layouts[bindingIndex].refit || binding.contains(kStorageAliasField)
+                 || isPackedNvfp4Binding(binding) != packedNvfp4)
+             {
+                 continue;
+@@ -1084,6 +1097,54 @@
+
+ } // namespace
+
++// The draft holds a strong reference to the arena, never to the base manager
++// or its movable Tensor views. Share both head inputs or neither.
++struct ExternalWeightManager::SharedHead
++{
++    std::shared_ptr<Tensor> arena;
++    std::filesystem::path checkpoint;
++    int device{};
++    Json recipes;
++    std::unordered_map<std::string, void*> addresses;
++
++    static Json eligible(Json const& config, Json const& bindings, bool draft)
++    {
++        char const* const enabled = std::getenv("EDGELLM_SHARE_NANBEIGE_HEAD");
++        if (!enabled || std::string_view(enabled) != "1" || config.value("spec_decode_type", "") != "dflash"
++            || !config.contains("dflash_config") || config.at("dflash_config").value("version", 0) != 2
++            || !config.contains("builder_config") || config.at("builder_config").value("tp_size", 0) != 1
++            || !config.at("builder_config").value(draft ? "spec_draft" : "spec_base", false)
++            || (!draft && config.value("model", "") != "nanbeige"))
++        {
++            return {};
++        }
++        Json result = Json::object();
++        for (auto const& binding : bindings)
++        {
++            // Refits and intra-component aliases have their own ownership contracts.
++            if (binding.contains(kStorageAliasField) || binding.value("destination", "input") != "input")
++            {
++                return {};
++            }
++            auto const name = binding.value("engine_name", "");
++            if (name != "lm_head.qweight" && name != "lm_head.scales")
++            {
++                continue;
++            }
++            if (binding.value("checkpoint_source", "component") != (draft ? "target" : "component")
++                || binding.contains("tp_shard") || binding.contains("activation_permutation_engine_name")
++                || binding.contains("role") || isPluginResourceBinding(binding)
++                || binding.value("assemble", "") != (name == "lm_head.qweight" ? "gptq_ffn_qweight" : ""))
++            {
++                return {};
++            }
++            result[name] = binding;
++            result[name].erase("checkpoint_source");
++        }
++        return result.size() == 2 ? result : Json{};
++    }
++};
++
+ struct ExternalWeightManager::LoadStatistics
+ {
+     Clock::time_point const start = Clock::now();
+@@ -1148,6 +1209,7 @@
+         return *this;
+     }
+     releasePluginResources();
++    mSharedHead = std::move(other.mSharedHead);
+     mWeightStorage = std::move(other.mWeightStorage);
+     mRefitWeights = std::move(other.mRefitWeights);
+     mWeights = std::move(other.mWeights);
+@@ -1227,7 +1289,7 @@
+ void ExternalWeightManager::loadCheckpointWeights(Json const& config, Json const& bindings,
+     std::filesystem::path const& configPath, std::filesystem::path const& componentCheckpointDir,
+     std::filesystem::path const& targetCheckpointDir, cudaStream_t stream, std::function<void()> const& checkCancelled,
+-    LoadStatistics& stats)
++    LoadStatistics& stats, ExternalWeightManager const* target)
+ {
+     CheckpointSources sources;
+     sources.open(config, bindings, componentCheckpointDir, targetCheckpointDir);
+@@ -1236,7 +1298,24 @@
+     stats.checkpointValidationTime = sources.checkpointValidationTime;
+
+     auto phaseStart = Clock::now();
+-    CheckpointBindingPlan const plan(bindings);
++    auto const recipes = SharedHead::eligible(config, bindings, target != nullptr);
++    std::unordered_map<std::string, void*> borrowed;
++    int device = 0;
++    if (!recipes.empty())
++    {
++        CUDA_CHECK(cudaGetDevice(&device));
++        if (target && target->mLoaded && target->mValidated && target->mSharedHead
++            && target->mSharedHead->arena == target->mWeightStorage
++            && target->mSharedHead->device == device && !targetCheckpointDir.empty()
++            && target->mSharedHead->checkpoint == normalizedPath(targetCheckpointDir)
++            && target->mSharedHead->recipes == recipes)
++        {
++            mSharedHead = target->mSharedHead;
++            borrowed = mSharedHead->addresses;
++            LOG_INFO("Reusing validated Nanbeige output head and scales for DFlash2");
++        }
++    }
++    CheckpointBindingPlan const plan(bindings, borrowed);
+     mWeightStorage = plan.allocateStorage(checkCancelled);
+     stats.weightArenaBytes = mWeightStorage ? static_cast<size_t>(mWeightStorage->getShape().volume()) : 0;
+     stats.aliasedWeightBytes = plan.aliasedWeightBytes;
+@@ -1254,13 +1333,26 @@
+             = makeDeferredRefitWeights(bindings, plan, sources, mWeightStorage, preparedWeights, checkCancelled);
+     }
+     registerPluginResources(bindings, preparedWeights);
++    if (!target && !recipes.empty() && mWeightStorage)
++    {
++        auto head = std::make_shared<SharedHead>();
++        head->arena = mWeightStorage;
++        head->checkpoint = normalizedPath(sources.componentDir);
++        head->device = device;
++        head->recipes = recipes;
++        for (auto const& item : recipes.items())
++        {
++            head->addresses.emplace(item.key(), preparedWeights.at(plan.bindingIndices.at(item.key())).rawPointer());
++        }
++        mSharedHead = std::move(head);
++    }
+     publishPersistentWeights(bindings, preparedWeights);
+ }
+
+ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath,
+     cudaStream_t stream, std::filesystem::path const& componentCheckpointDir,
+     std::filesystem::path const& targetCheckpointDir, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize,
+-    std::function<void()> const& checkCancelled)
++    std::function<void()> const& checkCancelled, ExternalWeightManager const* target)
+ {
+     if (checkCancelled)
+     {
+@@ -1284,7 +1376,7 @@
+     else
+     {
+         loadCheckpointWeights(
+-            config, bindings, configPath, componentCheckpointDir, targetCheckpointDir, stream, checkCancelled, stats);
++            config, bindings, configPath, componentCheckpointDir, targetCheckpointDir, stream, checkCancelled, stats, target);
+     }
+
+     if (checkCancelled)
+diff --git a/cpp/runtime/state/externalWeightManager.h b/cpp/runtime/state/externalWeightManager.h
+--- a/cpp/runtime/state/externalWeightManager.h
++++ b/cpp/runtime/state/externalWeightManager.h
+@@ -65,7 +65,7 @@
+     void load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath, cudaStream_t stream,
+         std::filesystem::path const& componentCheckpointDir = {}, std::filesystem::path const& targetCheckpointDir = {},
+         std::optional<int32_t> tpRank = std::nullopt, std::optional<int32_t> tpSize = std::nullopt,
+-        std::function<void()> const& checkCancelled = {});
++        std::function<void()> const& checkCancelled = {}, ExternalWeightManager const* target = nullptr);
+
+     void validateAgainstEngine(EngineExecutor const& executor, std::string_view engineLabel);
+
+@@ -102,12 +102,16 @@
+     void loadCheckpointWeights(nlohmann::json const& config, nlohmann::json const& bindings,
+         std::filesystem::path const& configPath, std::filesystem::path const& componentCheckpointDir,
+         std::filesystem::path const& targetCheckpointDir, cudaStream_t stream,
+-        std::function<void()> const& checkCancelled, LoadStatistics& stats);
++        std::function<void()> const& checkCancelled, LoadStatistics& stats, ExternalWeightManager const* target);
+     void releasePluginResources() noexcept;
+     void registerPluginResources(nlohmann::json const& bindings, std::vector<Tensor> const& preparedWeights);
+     void publishPersistentWeights(nlohmann::json const& bindings, std::vector<Tensor>& preparedWeights);
+
+-    // One allocation owns every checkpoint-backed engine input and plugin
++    // Keep a shared head alive even when the base manager is moved or destroyed.
++    struct SharedHead;
++    std::shared_ptr<SharedHead> mSharedHead{};
++
++    // One allocation owns the remaining checkpoint-backed engine inputs and plugin
+     // resource. Individual tensors below are stable, non-owning views into this
+     // storage.
+     std::shared_ptr<Tensor> mWeightStorage{};
+diff --git a/cpp/runtime/weight/checkpointReader.cpp b/cpp/runtime/weight/checkpointReader.cpp
+--- a/cpp/runtime/weight/checkpointReader.cpp
++++ b/cpp/runtime/weight/checkpointReader.cpp
+@@ -22,7 +22,9 @@
+ #include "common/safetensorsUtils.h"
+
+ #include <algorithm>
++#include <cstdlib>
+ #include <fstream>
++#include <string_view>
+ #include <limits>
+ #include <nlohmann/json.hpp>
+ #include <stdexcept>
+@@ -41,6 +43,27 @@
+ {
+
+ using Json = nlohmann::json;
++
++// Opt in only for checkpoints that remain immutable throughout the load.
++bool useReadOnlyRegistration()
++{
++#if defined(__linux__)
++    char const* const option = std::getenv("EDGELLM_READONLY_CHECKPOINT");
++    if (option && std::string_view(option) == "1")
++    {
++        int device = 0;
++        int supported = 0;
++        CUDA_CHECK(cudaGetDevice(&device));
++        CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrHostRegisterReadOnlySupported, device));
++        if (!supported)
++        {
++            LOG_WARNING("Read-only CUDA registration unsupported, using copy-on-write checkpoint mapping");
++        }
++        return supported != 0;
++    }
++#endif
++    return false;
++}
+
+ bool isSafetensorsIndex(std::filesystem::path const& path)
+ {
+@@ -304,7 +327,9 @@
+     }
+
+     Shard shard;
+-    shard.file = std::make_unique<file_io::MmapReader>(path, file_io::MmapReader::Mode::kCopyOnWrite);
++    shard.readOnly = useReadOnlyRegistration();
++    using Mode = file_io::MmapReader::Mode;
++    shard.file = std::make_unique<file_io::MmapReader>(path, shard.readOnly ? Mode::kReadOnly : Mode::kCopyOnWrite);
+     if (mRawShards.count(key) != 0)
+     {
+         return mOpenShards.emplace(key, std::move(shard)).first->second;
+@@ -394,7 +419,8 @@
+             ELLM_CHECK(range.first < range.second, "Empty checkpoint registration range");
+             auto* hostData = const_cast<int8_t*>(shard.file->getByteData()) + range.first;
+             size_t const bytes = range.second - range.first;
+-            CUDA_CHECK(cudaHostRegister(hostData, bytes, cudaHostRegisterMapped));
++            CUDA_CHECK(cudaHostRegister(hostData, bytes,
++                cudaHostRegisterMapped | (shard.readOnly ? cudaHostRegisterReadOnly : 0U)));
+             void* deviceData{nullptr};
+             cudaError_t const mappingStatus = cudaHostGetDevicePointer(&deviceData, hostData, 0);
+             if (mappingStatus != cudaSuccess)
+@@ -434,7 +460,8 @@
+     auto* hostData = const_cast<int8_t*>(shard.file->getByteData()) + begin;
+     size_t const registeredBytes = end - begin;
+     auto const registrationStart = std::chrono::steady_clock::now();
+-    CUDA_CHECK(cudaHostRegister(hostData, registeredBytes, cudaHostRegisterMapped));
++    CUDA_CHECK(cudaHostRegister(hostData, registeredBytes,
++        cudaHostRegisterMapped | (shard.readOnly ? cudaHostRegisterReadOnly : 0U)));
+     void* deviceData{nullptr};
+     cudaError_t const mappingStatus = cudaHostGetDevicePointer(&deviceData, hostData, 0);
+     if (mappingStatus != cudaSuccess)
+diff --git a/cpp/runtime/weight/checkpointReader.h b/cpp/runtime/weight/checkpointReader.h
+--- a/cpp/runtime/weight/checkpointReader.h
++++ b/cpp/runtime/weight/checkpointReader.h
+@@ -136,6 +136,7 @@
+         };
+
+         std::unique_ptr<file_io::MmapReader> file;
++        bool readOnly{false};
+         size_t dataOffset{0};
+         std::unordered_map<std::string, TensorInfo> tensors;
+         std::vector<Registration> registrations;

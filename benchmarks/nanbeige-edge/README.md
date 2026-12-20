@@ -9,6 +9,9 @@ watchdog. No production defaults or benchmark baselines change here.
 See the [initialization memory investigation](INITIALIZATION.md) for
 reader-only diagnostics that do not require loading either engine.
 
+The [optional native loader patch](lowmem/README.md) adds read-only
+checkpoint registration and output-head sharing, with a bounded test.
+
 ## What the adapter does
 
 - `convert.py` reads the official BF16 files in chunks. It rounds each group
