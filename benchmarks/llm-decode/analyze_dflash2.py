@@ -1,4 +1,4 @@
-"""Analyze protocol-v2 DFlash2 runs. No reply hashes or text in the CSV."""
+"""Analyze protocol-v2 Nanbeige runs. No reply hashes or text in the CSV."""
 import argparse
 import csv
 import json
@@ -46,15 +46,35 @@ def check_server_log(path, start):
     return size, None
 
 
+def client_timings(by, terminal):
+    """Use the same visible-token estimator on both standalone servers."""
+    chunks = defaultdict(list)
+    for event in by["chunk"]:
+        chunks[event["turn"]].append(event["t"])
+    for event in by["response_done"]:
+        i = event["turn"]
+        turn = terminal.get(i, {})
+        n = turn.get("visible_tokens")
+        times = chunks[i]
+        rate = None
+        if n and n > 1 and len(times) > 1 and times[-1] > times[0]:
+            rate = (n - 1) / (times[-1] - times[0])
+        event["timings"] = dict(cache_n=turn.get("cached"), predicted_n=n,
+                                predicted_per_second=rate)
+
+
 def summarise(events, reference, server_log=None):
     start = events[0]
+    standalone = start.get("workload") == "standalone"
     by = defaultdict(list)
     for e in events:
-        by[e["event"]].append(e)
+        by[e["event"]].append(e.copy())
     times = {name: {e["turn"]: e["t"] for e in by[name]}
              for name in ("request_sent", "first_token")}
     done = {e["turn"]: e for e in by["response_done"]}
     terminal = {e["turn"]: e for e in by["terminal"]}
+    if standalone:
+        client_timings(by, terminal)
     planned = start["n_prompts"]
     attempted = set(times["request_sent"])
     counts = Counter(e["status"] for i, e in terminal.items() if i in attempted)
@@ -84,7 +104,7 @@ def summarise(events, reference, server_log=None):
     oc = any(k.endswith("_event_cnt") and max(v) != min(v) for k, v in sensors.items())
     if oc:
         warn.add("overcurrent_counter_changed")
-    if by["abort"] and by["workload_end"] and len(by["retrieval"]) < 2:
+    if not standalone and by["abort"] and by["workload_end"] and len(by["retrieval"]) < 2:
         warn.add("retrieval_incomplete")
     if by["abort"] and by["workload_end"] and not any(e["reason"].startswith("cleanup_") for e in by["abort"]):
         warn.add("check_teardown_log")
@@ -154,7 +174,8 @@ def summarise(events, reference, server_log=None):
         pss_reason=None if pss else "container smaps_rollup unavailable",
         gpu_source="drm:fdinfo" if gpu else "none", gpu_mib=round(max(gpu), 1) if gpu else None,
         run_status="completed" if len(valid) == planned and end and not by["abort"]
-                   and not end.get("warnings") and len(by["retrieval"]) == 2 else "failed",
+                   and not end.get("warnings") and
+                   (bool(by["workload_end"]) if standalone else len(by["retrieval"]) == 2) else "failed",
         turns_planned=planned, turns_attempted=len(attempted), turns_succeeded=len(valid),
         turns_failed=failed, turns_cancelled=counts["cancelled"],
         turns_not_attempted=planned-len(attempted), failure_counts_by_reason=compact(dict(reasons)),
@@ -174,6 +195,15 @@ def summarise(events, reference, server_log=None):
     for name, values in metrics.items():
         for q in PCTS:
             row[f"{name}_p{q}"] = pct(values, q)
+    if standalone:
+        row.update(trim_client=start.get("trim_client", False), input_sha256=start["input_sha256"], decode_source="client visible tokens",
+                   cold_visible_tokens=cold_tim.get("predicted_n"),
+                   min_swap_free_mib=round(min(m["SwapFree"] for m in mem)/1024, 1) if mem else None)
+        if not pss:
+            row["pss_reason"] = "server smaps_rollup unavailable"
+        if not end or start["power_mode"] != end.get("power_mode") or warn.intersection(
+                {"power_mode_drift", "gpu_activity_unverified", "insufficient_samples"}):
+            row["run_status"] = "failed"
     if start.get("window"):
         window = start["window"]
         allocation, issue = (check_server_log(server_log, start) if server_log
@@ -221,16 +251,29 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     runs = [load(path) for path in args.jsonl]
-    if len({bool(events[0].get("window")) for events in runs}) > 1:
-        parser.error("summarize context and spoken-prompt runs separately")
+    if len({(bool(e[0].get("window")), e[0].get("workload"), e[0].get("input_sha256"))
+            for e in runs}) > 1:
+        parser.error("summarize identical workloads together")
     refs = {events[0]["label"].rsplit("-", 1)[0]:
             {e["turn"]: e["digest"] for e in events if e["event"] == "terminal"
              and e["status"] == "succeeded"} for events in runs if events[0]["label"].endswith("-before")}
     rows = []
+    first_replies = {}
     for path, events in zip(args.jsonl, runs):
         label = events[0]["label"]
-        ref = {} if label.endswith("-before") else refs.get(label.rsplit("-", 1)[0], {})
-        rows.append(summarise(events, ref, path.with_suffix(".log")))
+        group = "q4" if events[0].get("workload") == "standalone" else label.rsplit("-", 1)[0]
+        ref = {} if label.endswith("-before") else refs.get(group, {})
+        row = summarise(events, ref, path.with_suffix(".log"))
+        if events[0].get("workload") == "standalone":
+            backend = "edge" if label == "edge" else "q4"
+            replies = {e["turn"]: e["digest"] for e in events if e["event"] == "terminal"
+                       and e["status"] == "succeeded" and e["turn"] != 0}
+            prior = first_replies.get(backend, {})
+            paired = replies.keys() & prior.keys()
+            first_replies.setdefault(backend, replies)
+            row.update(run_order=len(rows) + 1, repeat_compared=len(paired),
+                       repeat_matches=sum(replies[i] == prior[i] for i in paired) if paired else None)
+        rows.append(row)
     with args.out.open("w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
