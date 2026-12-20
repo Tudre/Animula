@@ -1,7 +1,8 @@
 # Nanbeige4.3-3B initialization on Edge-LLM
 
 **Exploratory investigation, 2026-12-20.** The paired TensorRT engines
-remain unvalidated on Orin Nano 8 GB. Do not load the pair on this board.
+later generated short replies with [on-demand INT4 embeddings](lowmem/INT4.md).
+One reply diverged from standalone decoding. Do not load the pair on this board.
 The tests below inspect metadata and isolate the reader. They do not
 start an inference runtime.
 
