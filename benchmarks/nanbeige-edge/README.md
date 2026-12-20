@@ -6,6 +6,9 @@ but failed to complete inference. **Avoid running the pair on an 8 GB
 device.** A load stalled the host for about 91 minutes despite a memory
 watchdog. No production defaults or benchmark baselines change here.
 
+See the [initialization memory investigation](INITIALIZATION.md) for
+reader-only diagnostics that do not require loading either engine.
+
 ## What the adapter does
 
 - `convert.py` reads the official BF16 files in chunks. It rounds each group
