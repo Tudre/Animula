@@ -14,7 +14,7 @@ def logsoftmax(x):
     return centered - np.log(np.exp(centered).sum(axis=-1, keepdims=True))
 
 
-def forward(folder, ids, steps):
+def forward(folder, ids, steps, *, input_embeddings=None):
     file = folder / "model.safetensors"
     base, specs = metadata(file)
 
@@ -53,7 +53,11 @@ def forward(folder, ids, steps):
             x = np.concatenate([a*cos-b*sin, b*cos+a*sin], axis=-1)
         return np.repeat(x, 48//n, axis=1)
 
-    x = get("model.embed_tokens.weight")[ids].astype(np.float32)
+    if input_embeddings is None:
+        input_embeddings = get("model.embed_tokens.weight")[ids]
+    if input_embeddings.shape != (*ids.shape, 3072):
+        raise ValueError("expected one 3072-channel input embedding per token")
+    x = input_embeddings.astype(np.float32)
     for loop in range(2):
         for layer in range(22):
             prefix = f"model.layers.{layer}."
