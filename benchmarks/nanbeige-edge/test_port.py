@@ -6,6 +6,7 @@ import numpy as np
 from build import TwoPass
 from convert import layouts, pack
 from embedding_int4 import quantize
+from greedy_probe import unpack
 
 
 class TestPort(unittest.TestCase):
@@ -49,6 +50,7 @@ class TestPort(unittest.TestCase):
         result = quantize(x)
         codes = result["nanbeige_int4_g128"]
         scales = result["nanbeige_int4_scale"]
+        np.testing.assert_array_equal(unpack(codes, scales), x)
         self.assertEqual(codes.shape, (513, 128))
         self.assertEqual(scales.shape, (513, 2))
         self.assertEqual(codes.dtype, np.uint8)

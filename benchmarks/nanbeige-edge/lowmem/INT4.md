@@ -89,6 +89,7 @@ the first request. On-demand lookup completed both eight-token requests
 from `smoke.json` with `num_logprobs` removed for both engines. The first
 reply matched. On the second, the third token differed even in isolation.
 The standalone target's top two candidates there were only 0.031 log
-probability units apart. The cause remains open. An earlier two-request
+probability units apart. A [follow-up check](GREEDY.md) found an exact tie
+in the verifier and a separate mismatch at step eight. An earlier two-request
 attempt crossed the guard during shutdown. These checks establish that
 the pair can execute, with correctness and memory stability still open.
