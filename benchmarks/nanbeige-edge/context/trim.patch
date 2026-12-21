@@ -1,0 +1,23 @@
+--- a/examples/cpp/llm_inference.cpp
++++ b/examples/cpp/llm_inference.cpp
+@@ -1,3 +1,4 @@
++#include <malloc.h>
+ /*
+  * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  * SPDX-License-Identifier: Apache-2.0
+@@ -975,6 +976,7 @@
+     auto benchmarkStart = std::chrono::high_resolution_clock::now();
+
+     // Process each request with progress indication
++    LOG_INFO("Returned free heap pages before inference: %d", malloc_trim(0));
+     LOG_INFO("Processing %zu batched requests...", batchedRequests.size());
+     for (size_t requestIdx = 0; requestIdx < batchedRequests.size(); ++requestIdx)
+     {
+@@ -1111,5 +1113,7 @@
+                 responseJson["logprobs"] = std::move(logprobsJson);
+             }
+             outputData["responses"].push_back(responseJson);
++            std::ofstream(args.outputFile + ".partial") << outputData.dump();
++
+         }
+     }
