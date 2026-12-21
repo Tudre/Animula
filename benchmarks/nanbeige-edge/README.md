@@ -1,8 +1,9 @@
 # Nanbeige4.3-3B on TensorRT Edge-LLM
 
 **Exploratory port, 2026-12-19.** The standalone INT4 target built and
-generated tokens on an Orin Nano 8 GB. The paired DFlash2 engines built
-but failed to complete inference. **Avoid running the pair on an 8 GB
+generated tokens on an Orin Nano 8 GB. The DFlash2 pair later completed a short
+[on-demand INT4 embedding check](lowmem/INT4.md) with a greedy output
+mismatch and very little swap headroom. **Avoid running the pair on an 8 GB
 device.** A load stalled the host for about 91 minutes despite a memory
 watchdog. No production defaults or benchmark baselines change here.
 
@@ -93,7 +94,7 @@ and 40. It preserves the target-state projection, codebooks, selector
 projection, convolution base kernels and norms in FP16. The following
 builds the two graphs and optionally creates an alternative copy with
 an FP8 embedding sidecar. The sidecar changes the input precision.
-Neither pair has passed a generation check.
+Neither the FP16 nor the FP8 embedding pair has passed a generation check.
 
 ```bash
 hf download Nanbeige/Nanbeige4.3-3B-Dflash2 --revision 0cf2149218bd5ea806c0e7c0760b146b036bd2c4 \

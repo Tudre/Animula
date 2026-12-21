@@ -107,4 +107,5 @@ CMake recipe above is an alternative for a clean tree.
   cannot be added to predict peak system memory.
 - With both switches enabled, the standalone target produced the same
   16 greedy tokens and all 16 top-ten log probability lists matched
-  the earlier unmodified CLI run. The paired runtime remains untested.
+  the earlier unmodified CLI run. A subsequent [INT4 embedding experiment](INT4.md)
+  reached generation with DFlash2 but failed greedy equivalence.

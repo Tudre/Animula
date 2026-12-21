@@ -5,6 +5,7 @@ import numpy as np
 
 from build import TwoPass
 from convert import layouts, pack
+from embedding_int4 import quantize
 
 
 class TestPort(unittest.TestCase):
@@ -38,6 +39,29 @@ class TestPort(unittest.TestCase):
             code = (weights[k // 8] >> (4 * (k % 8))) & 15
             scale = scales[k // 128].astype(np.float32)
             self.assertTrue(np.all(abs(x[:, k] - (code - 8) * scale) <= .501 * scale))
+
+    def test_int4_embedding(self):
+        # Exercise two scales, a chunk boundary, and both nibble positions.
+        x = np.zeros((513, 256), dtype=np.float16)
+        x[0, :2] = [-7, 7]
+        x[0, 128:130] = [14, -14]
+        x[-1, -2:] = [3.5, -3.5]
+        result = quantize(x)
+        codes = result["nanbeige_int4_g128"]
+        scales = result["nanbeige_int4_scale"]
+        self.assertEqual(codes.shape, (513, 128))
+        self.assertEqual(scales.shape, (513, 2))
+        self.assertEqual(codes.dtype, np.uint8)
+        self.assertEqual(scales.dtype, np.float16)
+        self.assertTrue((scales > 0).all())
+        self.assertTrue((codes[1] == 0x88).all())
+        self.assertEqual((codes[0, 0], codes[0, 64], codes[-1, -1]), (0xf1, 0x1f, 0x1f))
+        self.assertEqual((scales[0, 0], scales[0, 1], scales[-1, 1]), (1, 2, .5))
+        with self.assertRaises(ValueError):
+            quantize(x[:, :-1])
+        x[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            quantize(x)
 
     def test_layout(self):
         for name in ["fc.weight", "model.embed_tokens.weight", "candidate_selector.hidden_projection.weight"]:

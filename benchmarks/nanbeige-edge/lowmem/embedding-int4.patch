@@ -1,0 +1,209 @@
+diff --git a/cpp/kernels/embeddingKernels/embeddingKernels.cu b/cpp/kernels/embeddingKernels/embeddingKernels.cu
+--- a/cpp/kernels/embeddingKernels/embeddingKernels.cu
++++ b/cpp/kernels/embeddingKernels/embeddingKernels.cu
+@@ -20,6 +20,8 @@
+ #include "embeddingKernels.h"
+ #include "kernels/common/vectorizedTypes.cuh"
+ #include <cmath>
++#include <cstring>
++#include <vector>
+ #include <cub/block/block_scan.cuh>
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -35,6 +37,62 @@
+
+ namespace
+ {
++
++// Text-only fallback for a read-only file mapping. The host buffers must outlive both transfers.
++void readNanbeigeRows(int32_t const* inputIds, uint8_t const* weights, void const* scales, half* output,
++    int64_t count, int64_t hiddenSize, int32_t vocabSize, cudaStream_t stream)
++{
++    std::vector<int32_t> ids(count);
++    std::vector<half> rows(count * hiddenSize, __float2half(0.0F));
++    CUDA_CHECK(cudaMemcpyAsync(ids.data(), inputIds, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    auto const* factors = static_cast<uint8_t const*>(scales);
++    for (int64_t i = 0; i < count; ++i)
++    {
++        int32_t const id = ids[i];
++        if (id < 0 || id >= vocabSize)
++        {
++            continue;
++        }
++        for (int64_t k = 0; k < hiddenSize; k += 128)
++        {
++            int64_t const start = id * hiddenSize + k;
++            // The safetensors payload can begin at an odd byte offset.
++            half scale;
++            std::memcpy(&scale, factors + (start / 128) * sizeof(half), sizeof(half));
++            for (int j = 0; j < 128; j += 2)
++            {
++                int const pair = weights[(start + j) / 2];
++                rows[i * hiddenSize + k + j] = __float2half(((pair & 15) - 8) * __half2float(scale));
++                rows[i * hiddenSize + k + j + 1] = __float2half(((pair >> 4) - 8) * __half2float(scale));
++            }
++        }
++    }
++    CUDA_CHECK(cudaMemcpyAsync(output, rows.data(), rows.size() * sizeof(half), cudaMemcpyHostToDevice, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++}
++
++// Unpack only the requested rows. Adjacent signed values use an offset of eight.
++struct NanbeigeInt4Loader
++{
++    static constexpr uint32_t vecSize = DVec<half>::vec_size;
++    static_assert(128 % vecSize == 0 && vecSize % 2 == 0);
++    uint8_t const* table;
++    half const* scales;
++
++    __device__ __forceinline__ void load(int32_t tokenId, int64_t hiddenSize, uint32_t offset, DVec<half>& out) const
++    {
++        int64_t const index = static_cast<int64_t>(tokenId) * hiddenSize + offset;
++        float const scale = __half2float(scales[index / 128]);
++#pragma unroll
++        for (uint32_t i = 0; i < vecSize / 2; ++i)
++        {
++            int const pair = table[index / 2 + i];
++            out[2 * i] = __float2half(((pair & 15) - 8) * scale);
++            out[2 * i + 1] = __float2half(((pair >> 4) - 8) * scale);
++        }
++    }
++};
+
+ //! \brief FP16 embedding loader for template-based kernel
+ struct Fp16EmbeddingLoader
+@@ -690,7 +748,33 @@
+         : embeddingTable.getDataType() == trt_edgellm::DataType::kFP8 ? EmbeddingTableFormat::kFP8
+                                                                       : EmbeddingTableFormat::kFP16;
+
+-    if (format == EmbeddingTableFormat::kNVFP4)
++    if (format == EmbeddingTableFormat::kNanbeigeInt4)
++    {
++        check::check(descriptor && descriptor->groupSize == 128 && hiddenSize == 3072 && vocabSize == 166144
++                && embeddingTable.getDataType() == trt_edgellm::DataType::kUINT8 && embeddingShape[1] == hiddenSize / 2,
++            "Invalid packed Nanbeige INT4 table");
++        rt::Coords const expectedScales{vocabSize, hiddenSize / 128};
++        check::check(scales && scales->get().getShape() == expectedScales
++                && scales->get().getDataType() == trt_edgellm::DataType::kHALF,
++            "Invalid Nanbeige INT4 group scales");
++        if (embeddingTable.getDeviceType() == rt::DeviceType::kCPU)
++        {
++            check::check(!hasMultimodal && scales->get().getDeviceType() == rt::DeviceType::kCPU,
++                "Demand lookup only supports text and file-backed scales");
++            cudaStreamCaptureStatus capture;
++            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
++            check::check(capture == cudaStreamCaptureStatusNone, "Disable CUDA graphs for INT4 demand lookup");
++            readNanbeigeRows(inputIdsPtr, embeddingTable.dataPointer<uint8_t>(), scales->get().rawPointer(),
++                outputPtr, batchSize * seqLen, hiddenSize, vocabSize, stream);
++            return;
++        }
++        check::check(scales->get().getDeviceType() == rt::DeviceType::kGPU, "Expected device INT4 scales");
++        NanbeigeInt4Loader loader{embeddingTable.dataPointer<uint8_t>(), scales->get().dataPointer<half>()};
++        launchEmbeddingLookupKernel(inputIdsPtr, loader, multimodalIndicesPtr, imageTokenIdValue, imageEmbedsPtr,
++            imageTokenLen, audioTokenIdValue, audioEmbedsPtr, audioTokenLen, outputPtr, batchSize, seqLen, vocabSize,
++            hiddenSize, stream);
++    }
++    else if (format == EmbeddingTableFormat::kNVFP4)
+     {
+ #if SUPPORTS_FP8
+         check::check(descriptor != nullptr, "packed NVFP4 embedding tables require an explicit descriptor");
+@@ -797,7 +881,8 @@
+     rt::OptionalInputTensor multimodalIndices, std::optional<int32_t> imageTokenId, rt::OptionalInputTensor imageEmbeds,
+     std::optional<int32_t> audioTokenId, rt::OptionalInputTensor audioEmbeds)
+ {
+-    if (descriptor.format == EmbeddingTableFormat::kNVFP4)
++    if (descriptor.format == EmbeddingTableFormat::kNVFP4
++        || descriptor.format == EmbeddingTableFormat::kNanbeigeInt4)
+     {
+         embeddingLookupImpl(inputIds, embeddingTable, scales, output, stream, multimodalIndices, imageTokenId,
+             imageEmbeds, audioTokenId, audioEmbeds, &descriptor);
+diff --git a/cpp/kernels/embeddingKernels/embeddingKernels.h b/cpp/kernels/embeddingKernels/embeddingKernels.h
+--- a/cpp/kernels/embeddingKernels/embeddingKernels.h
++++ b/cpp/kernels/embeddingKernels/embeddingKernels.h
+@@ -32,6 +32,7 @@
+     kFP16,
+     kFP8,
+     kNVFP4,
++    kNanbeigeInt4,
+ };
+
+ //! \brief Describes the physical representation of an embedding table.
+diff --git a/cpp/runtime/llmRuntimeUtils.cpp b/cpp/runtime/llmRuntimeUtils.cpp
+--- a/cpp/runtime/llmRuntimeUtils.cpp
++++ b/cpp/runtime/llmRuntimeUtils.cpp
+@@ -30,6 +30,7 @@
+
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <limits>
+ #include <optional>
+ #include <ostream>
+@@ -913,9 +914,63 @@
+     }
+
+     std::vector<rt::Tensor> tensors;
+-    ELLM_CHECK(
+-        safetensors::loadSafetensors(embeddingPath, tensors, stream, offload ? DeviceType::kCPU : DeviceType::kGPU),
+-        format::fmtstr("Failed to load embedding file: %s", embeddingPath.string().c_str()));
++    auto const* demand = std::getenv("EDGELLM_NANBEIGE_DEMAND");
++    if (demand && std::string_view(demand) == "1")
++    {
++        ELLM_CHECK(!offload && !nvfp4Descriptor && fileMetadata.tensors.size() == 2,
++            "Demand lookup requires the INT4 sidecar without embedding offload");
++        // Non-owning tensor views. This single-model CLI keeps one immutable mapping until exit.
++        static std::filesystem::path const source = std::filesystem::canonical(embeddingPath);
++        static file_io::MmapReader const mapped(source);
++        ELLM_CHECK(source == std::filesystem::canonical(embeddingPath) && mapped.getSize() == reader.getSize(),
++            "Cannot switch INT4 sidecars within a process");
++        for (auto const& entry : fileMetadata.tensors)
++        {
++            ELLM_CHECK(entry.name == "nanbeige_int4_g128" || entry.name == "nanbeige_int4_scale",
++                "Demand lookup requires Nanbeige INT4 tensors");
++            // Tensor's non-owning constructor takes void*. The lookup only reads this mapping.
++            auto* data = const_cast<int8_t*>(mapped.getByteData()) + fileMetadata.dataOffset + entry.offset;
++            tensors.emplace_back(data, entry.shape, DeviceType::kCPU, entry.dataType, entry.name);
++            ELLM_CHECK(static_cast<size_t>(tensors.back().getMemoryCapacity()) == entry.bytes,
++                "Invalid file-backed INT4 payload size");
++        }
++        LOG_INFO("Demand-paged INT4 rows enabled");
++    }
++    else
++    {
++        ELLM_CHECK(
++            safetensors::loadSafetensors(embeddingPath, tensors, stream, offload ? DeviceType::kCPU : DeviceType::kGPU),
++            format::fmtstr("Failed to load embedding file: %s", embeddingPath.string().c_str()));
++    }
++
++    // The distinct tensor names also make an unpatched runtime reject this sidecar.
++    auto* packed = findEmbeddingTensor(tensors, "nanbeige_int4_g128");
++    auto* factors = findEmbeddingTensor(tensors, "nanbeige_int4_scale");
++    if (packed != nullptr || factors != nullptr)
++    {
++        ELLM_CHECK(packed && factors && tensors.size() == 2 && !nvfp4Descriptor && !offload,
++            "Expected Nanbeige INT4 table and group scales without embedding offload");
++        rt::Coords const packedShape{166144, 1536};
++        rt::Coords const scaleShape{166144, 24};
++        ELLM_CHECK(packed->getDataType() == DataType::kUINT8 && packed->getShape() == packedShape,
++            "Expected U8 Nanbeige INT4 table [166144, 1536]");
++        ELLM_CHECK(factors->getDataType() == DataType::kHALF && factors->getShape() == scaleShape,
++            "Expected FP16 Nanbeige INT4 scales [166144, 24]");
++
++        EmbeddingData result;
++        auto& desc = result.descriptor;
++        desc.format = kernel::EmbeddingTableFormat::kNanbeigeInt4;
++        desc.logicalShape = rt::Coords{166144, 3072};
++        desc.packedShape = packedShape;
++        desc.packedDataType = packed->getDataType();
++        desc.groupSize = 128;
++        desc.scaleShape = scaleShape;
++        desc.scaleDataType = factors->getDataType();
++        result.table = std::move(*packed);
++        result.tableScalingFactor = std::move(*factors);
++        LOG_INFO("Loaded Nanbeige INT4 embedding [166144, 3072] with FP16 scales per 128 channels");
++        return result;
++    }
+
+     rt::Tensor* embeddingPtr = findEmbeddingTensor(tensors, kEmbeddingTensorName);
+     if (nvfp4Descriptor.has_value())
