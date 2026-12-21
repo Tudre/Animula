@@ -7,6 +7,8 @@ mismatch and very little swap headroom. **Avoid running the pair on an 8 GB
 device.** A load stalled the host for about 91 minutes despite a memory
 watchdog. No production defaults or benchmark baselines change here.
 
+The [context screen](context/README.md) tests fresh retrieval with the INT4 pair.
+
 See the [initialization memory investigation](INITIALIZATION.md) for
 reader-only diagnostics that do not require loading either engine.
 
