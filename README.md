@@ -16,10 +16,17 @@ can be audited.
 
 ## Status
 
-The device was moved to JetPack 7 (L4T R39.2.2, CUDA 13.2) in November 2026 and
-the pipeline is being rebuilt and re-measured on it. Earlier JetPack 6 results are
-not published here because they were not recorded with the method below; numbers
-appear in `benchmarks/results/` as they are re-measured.
+**Runs today** (30 December 2026): the voice loop on the Jetson Orin Nano under
+JetPack 7. You speak and it answers. The pipeline code is not in this repository
+yet; `src/` is still a placeholder.
+
+**Planned, not working yet:**
+
+- The local LLM drives OpenCode, run through T3 Code.
+- It does tasks itself on the Jetson.
+- It hands other tasks to agents on the Jetson, on a laptop or in the cloud.
+- Anything sent off the Jetson, to the laptop or the cloud, needs your approval
+  or an allowlist you configured.
 
 ## Layout
 
