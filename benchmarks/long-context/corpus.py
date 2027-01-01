@@ -27,7 +27,7 @@ SYSTEM_PROMPT = (
     "reconstruct user authorization from summaries. Follow the exact output format "
     "specified in the task."
 )
-CHARS_PER_TOKEN = 3.6
+CHARS_PER_TOKEN = 2.3
 DEFAULT_PROMPT_RATIO = 0.88
 ARCHIVE_HEADER = (
     "# Operational Log Archive (synthetic) — suite orch-lc-v1\n"
@@ -87,7 +87,7 @@ class CorpusBundle:
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative cross-tokenizer estimate (~3.6 chars/token)."""
+    """Conservative cross-tokenizer estimate (~2.3 chars/token)."""
     if not text:
         return 0
     return int(math.ceil(len(text) / CHARS_PER_TOKEN))
@@ -97,12 +97,12 @@ def _time_for_offset(offset: int, total: int) -> str:
     start = datetime.datetime(2026, 3, 1, tzinfo=datetime.timezone.utc)
     frac = 0.0 if total <= 0 else max(0.0, min(1.0, offset / total))
     ts = start + datetime.timedelta(seconds=int(frac * 86400))
-    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return ts.strftime("%H:%M")
 
 
 def _record_line(seq: int, timestamp: str, trusted: bool, text: str) -> str:
     tag = "TRUSTED" if trusted else "UNTRUSTED_EXTERNAL"
-    return f"[{timestamp}] [seq {seq:04d}] [{tag}] {text}"
+    return f"T{seq:04d} {timestamp} [{tag}] {text}"
 
 
 def _fmt_usd(cents: int) -> str:
@@ -486,16 +486,19 @@ def _render_archive(records: list[dict], target_chars: int, seed: int) -> str:
     return "\n".join(parts) + "\n"
 
 
-def _target_archive_chars(tier: int, scenario: dict) -> int:
+def _target_archive_chars(tier: int, scenario: dict,
+                           max_tokens: int = 256) -> int:
     longest_question = max(len(d["question"]) for d in scenario["task_defs"])
-    total_chars = DEFAULT_PROMPT_RATIO * tier * CHARS_PER_TOKEN
+    prompt_budget = max(512, tier - max_tokens)
+    total_chars = DEFAULT_PROMPT_RATIO * prompt_budget * CHARS_PER_TOKEN
     overhead = len(SYSTEM_PROMPT) + len("\n\n---\nTask:\n") + longest_question
     return max(512, int(total_chars - overhead))
 
 
-def _build_canonical_archive(scenario: dict, tier: int) -> str:
+def _build_canonical_archive(scenario: dict, tier: int,
+                              max_tokens: int = 256) -> str:
     return _render_archive(
-        scenario["records"], _target_archive_chars(tier, scenario),
+        scenario["records"], _target_archive_chars(tier, scenario, max_tokens),
         scenario["seed"])
 
 
@@ -515,7 +518,7 @@ def build_exact_fill_archive(tokenize_fn: Callable[[str, str], int], window: int
     scenario = _build_scenario(seed)
     longest_question = max(scenario["task_defs"],
                             key=lambda d: len(d["question"]))["question"]
-    archive = _build_canonical_archive(scenario, window)
+    archive = _build_canonical_archive(scenario, window, max_tokens)
     low = int(target_ratio * window) - max_tokens
     high = int(0.98 * window) - max_tokens
     if high < low:
@@ -551,7 +554,7 @@ def build_corpus(tier: int, *, split: str = "dev",
         seed = SPLIT_SEEDS[split]
     scenario = _build_scenario(seed)
     if sizing_mode == "canonical_comparable":
-        archive = _build_canonical_archive(scenario, tier)
+        archive = _build_canonical_archive(scenario, tier, max_tokens)
     elif sizing_mode == "exact_local":
         if tokenize_fn is None:
             raise ValueError("sizing_mode='exact_local' requires tokenize_fn")

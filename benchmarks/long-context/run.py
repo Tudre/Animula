@@ -879,6 +879,9 @@ def run_one_rung(model_path, window: int, *, kv_type: str, out_dir,
             min_swap_free_mib = min(swap_vals) if swap_vals else None
         kv_total_mib = (summary.kv_total_mib if summary is not None
                          and summary.entries else None)
+        recurrent_total_mib = (summary.recurrent_total_mib
+                                 if summary is not None
+                                 and summary.entries else None)
         cold_prefill = (session.get("cold_prefill_tok_s")
                          if session is not None else None)
         attached_only_warnings = (
@@ -922,6 +925,9 @@ def run_one_rung(model_path, window: int, *, kv_type: str, out_dir,
                 if managed or log_path.is_file() else None),
         "kv_total_mib": (round(kv_total_mib, 4)
                           if kv_total_mib is not None else None),
+        "recurrent_total_mib": (round(recurrent_total_mib, 4)
+                                  if recurrent_total_mib is not None
+                                  else None),
         "peak_used_mib": (round(peak_used_mib, 2)
                           if peak_used_mib is not None else None),
         "min_avail_mib": (round(min_avail_mib, 2)
@@ -1162,6 +1168,8 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                 estimator.add_observation(RungObservation(
                     window=window_value,
                     kv_total_mib=float(rung["kv_total_mib"]),
+                    recurrent_total_mib=float(
+                        rung.get("recurrent_total_mib") or 0.0),
                     peak_used_mib=float(rung["peak_used_mib"]),
                     min_avail_mib=float(rung["min_avail_mib"]),
                     min_swap_free_mib=rung.get("min_swap_free_mib"),

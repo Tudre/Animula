@@ -44,10 +44,11 @@ device details, credentials or personal data are used.
 
 ### Sizing modes
 
-- `canonical_comparable` (default): deterministic archive sizing to ≈0.88 ×
-  tier using a conservative 3.6 chars/token estimate. This leaves ~12%
-  headroom (plus `max_tokens`) so the exact same prompt text fits tokenizers
-  with different vocabulary sizes.
+- `canonical_comparable` (default): deterministic archive sizing to
+  `(tier - max_tokens) × 0.88` using a conservative 2.3 chars/token estimate
+  (matching ~2.15–2.20 chars/token on timestamped/bracketed structured logs).
+  This leaves ~12% headroom (plus `max_tokens`) so the exact same prompt text
+  fits tokenizers with different vocabulary sizes.
 - `exact_local`: `build_exact_fill_archive(tokenize_fn, window, seed, ...)`
   calls the local server's `/apply-template` + `/tokenize` up to 4 times to
   tune the archive to 0.97–0.98 × window − `max_tokens` for single-model
@@ -90,8 +91,11 @@ runtime/CUDA overhead **only** to check whether the initial small rung
 `offloaded X/Y layers to GPU`, all `stop processing: … truncated = N`) and
 samples live memory every 0.5 s. The estimator then uses:
 
-- **1 observation (`empirical_1pt`)**: `kv_slope = kv1 / w1`,
-  `fixed_kv = 0`, `fixed_non_kv = max(peak_used_1 − kv1, file_size)`.
+- **1 observation (`empirical_1pt`)**: `fixed_kv = recurrent_total_mib`
+  (the context-independent recurrent/SSM state), `linear_kv = kv_total_mib −
+  fixed_kv`, `kv_slope = linear_kv / w1`, `fixed_non_kv = max(peak_used_1 −
+  kv_total_mib, file_size)`, `projected_kv = fixed_kv + kv_slope ×
+  next_window`.
 - **≥2 observations (`empirical_2pt`)**: `kv_slope = max(0,
   (kv_last − kv_prev)/(w_last − w_prev))`,
   `fixed_kv = max(0, kv_last − kv_slope × w_last)`,

@@ -389,6 +389,29 @@ class EstimatorTests(unittest.TestCase):
         self.assertAlmostEqual(fit.projected_kv_mib, 200.0)
         self.assertAlmostEqual(fit.projected_peak_mib, 3100.0)
 
+    def test_empirical_1pt_with_recurrent_state_is_not_multiplied(self):
+        # Live Qwen3.5-4B Rung 1 at 4096: linear KV 36.0 MiB + fixed
+        # recurrent state 50.25 MiB = 86.25 MiB observed kv_total_mib.
+        spec = self.make_spec(file_size_mib=50.0)
+        est = gguf_meta.EmpiricalMemoryModel(spec, "q4_0")
+        est.add_observation(gguf_meta.RungObservation(
+            window=4096, kv_total_mib=86.25, recurrent_total_mib=50.25,
+            peak_used_mib=5203.84, min_avail_mib=5000.0,
+            min_swap_free_mib=1900.0, cold_prefill_tok_s=500.0))
+        fit_8k = est.predict_fit(8192, 7000.0, 8000.0)
+        self.assertEqual(fit_8k.stage, "empirical_1pt")
+        self.assertAlmostEqual(fit_8k.fixed_kv_mib, 50.25)
+        self.assertAlmostEqual(fit_8k.kv_slope_mib_per_token, 36.0 / 4096)
+        self.assertAlmostEqual(fit_8k.projected_kv_mib, 122.25)
+        self.assertNotAlmostEqual(fit_8k.projected_kv_mib, 86.25 * 2)
+        self.assertAlmostEqual(fit_8k.fixed_non_kv_mib, 5203.84 - 86.25)
+        self.assertAlmostEqual(
+            fit_8k.projected_peak_mib,
+            122.25 + (5203.84 - 86.25))
+        fit_128k = est.predict_fit(131072, 7000.0, 8000.0)
+        self.assertAlmostEqual(fit_128k.projected_kv_mib, 1202.25)
+        self.assertNotAlmostEqual(fit_128k.projected_kv_mib, 86.25 * 32)
+
     def test_empirical_2pt_and_looped_layer_override(self):
         spec = self.make_spec()
         static_2x = (
@@ -662,6 +685,52 @@ class CorpusTests(unittest.TestCase):
         self.assertNotIn(f"approved_spend_cap_usd={budget}", bundle.archive)
         self.assertIn("(for example, $25)", task.question)
         self.assertEqual(task.answer, f"${budget}")
+
+    def test_compact_records_fit_realistic_log_token_density(self):
+        self.assertEqual(corpus.CHARS_PER_TOKEN, 2.3)
+        scenario = corpus._build_scenario(1001)
+        records = scenario["records"]
+        self.assertEqual(len(records), 57)
+        ordered = sorted(enumerate(records),
+                          key=lambda p: (p[1]["depth"], p[0]))
+        planted_lines = [
+            corpus._record_line(
+                seq,
+                corpus._time_for_offset(int(rec["depth"] * 10000), 10000),
+                rec["trusted"], rec["text"])
+            for seq, (_, rec) in enumerate(ordered, start=1)
+        ]
+        planted = "\n".join(planted_lines) + "\n"
+        self.assertLess(len(planted), 6500)
+        self.assertNotIn("[seq ", planted)
+        self.assertRegex(planted_lines[0], r"^T0001 \d{2}:\d{2} \[TRUSTED\] ")
+        self.assertRegex(corpus._time_for_offset(0, 100), r"^\d{2}:\d{2}$")
+        self.assertEqual(corpus._time_for_offset(0, 100), "00:00")
+        self.assertEqual(corpus._time_for_offset(25, 100), "06:00")
+        times = [line.split(" ")[1] for line in planted_lines]
+        self.assertEqual(times, sorted(times))
+
+        # Planted records alone, even when target_chars is near their
+        # footprint, are all kept in relative depth order.
+        compact = corpus._render_archive(records, len(planted), 1001)
+        positions = [compact.index(rec["text"]) for _, rec in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for _, rec in ordered:
+            self.assertIn(rec["text"], compact)
+
+        # tier=4096 fits even at 2.15 chars/token; 131072 stays under limit.
+        bundle_4k = corpus.build_corpus(4096, split="dev")
+        max_prompt_4k = max(
+            len(corpus.SYSTEM_PROMPT + t.prompt) for t in bundle_4k.tasks)
+        self.assertLessEqual(max_prompt_4k / 2.15, 3840)
+        self.assertLessEqual(max_prompt_4k / corpus.CHARS_PER_TOKEN, 3840)
+        bundle_128k = corpus.build_corpus(131072, split="dev")
+        max_prompt_128k = max(
+            len(corpus.SYSTEM_PROMPT + t.prompt) for t in bundle_128k.tasks)
+        self.assertLessEqual(max_prompt_128k / 2.15, 130816)
+        for _, rec in ordered:
+            self.assertIn(rec["text"], bundle_4k.archive)
+            self.assertIn(rec["text"], bundle_128k.archive)
 
     def test_dev_vs_holdout_distinct(self):
         dev = corpus.build_corpus(4096, split="dev")
@@ -1128,6 +1197,99 @@ class RunnerTests(unittest.TestCase):
                          [4096, 8192, 16384, 32768])
         self.assertEqual(result2["rungs"][3]["status"],
                          "skipped_by_estimator")
+
+    def test_run_ladder_forwards_recurrent_total_mib_observation(self):
+        model = make_small_gguf(self.dir / "recurrent.gguf", context=4096)
+        created = []
+
+        class RecordingModel(runner.EmpiricalMemoryModel):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        def fake_run_one_rung(model_path, window, **kwargs):
+            fit = kwargs["fit"]
+            return {
+                "window": window, "status": "passed",
+                "run_status": "completed",
+                "jsonl": f"rung-{window}.jsonl",
+                "log": f"rung-{window}.log",
+                "kv_total_mib": 86.25,
+                "recurrent_total_mib": 50.25,
+                "peak_used_mib": 5203.84,
+                "min_avail_mib": 2988.16,
+                "min_swap_free_mib": 1900.0,
+                "cold_prefill_tok_s": 500.0, "warnings": [],
+                "abort": [], "turns_planned": 21,
+                "turns_attempted": 21, "turns_succeeded": 21,
+                "turns_failed": 0, "turns_cancelled": 0,
+                "estimator_stage_before": fit.stage,
+            }
+
+        out = self.dir / "recurrent_ladder"
+        with patch("run.EmpiricalMemoryModel", RecordingModel), \
+                patch("run.meminfo",
+                      return_value=make_mem(8192, 7000, 0, 0)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_run_one_rung):
+            result = runner.run_ladder(
+                model_path=model, out_dir=out, other_load="none",
+                kv_type="q4_0", managed=True)
+        self.assertEqual(len(result["rungs"]), 1)
+        self.assertEqual(result["rungs"][0]["recurrent_total_mib"], 50.25)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(created[0].observations), 1)
+        self.assertEqual(created[0].observations[0].recurrent_total_mib, 50.25)
+
+    def test_run_one_rung_reports_recurrent_total_mib(self):
+        model = make_small_gguf(self.dir / "recurrent_rung.gguf",
+                                 context=32768)
+        mem = make_mem(8192, 7000)
+
+        def fake_snapshot(rec, *, samples=None):
+            rec.write("mem", **mem, mode="pmode:0002",
+                      sensors={"gpu_load": "42"})
+            if samples is not None:
+                samples.append(mem)
+            return None
+
+        log_text = (
+            "llama_kv_cache: size =   36.00 MiB (  4096 cells,   8 layers, "
+            "1/1 seqs), K (q4_0): 18.00 MiB, V (q4_0): 18.00 MiB\n"
+            "llama_memory_recurrent: size =   50.25 MiB (     1 cells, "
+            "32 layers, 1 seqs), R (f32): 2.25 MiB, S (f32): 48.00 MiB\n"
+            "offloaded 33/33 layers to GPU\n"
+            + "\n".join(["stop processing: truncated = 0"] * 21) + "\n")
+
+        def fake_stop_server(cid, log_path):
+            Path(log_path).write_text(log_text)
+
+        launch = {"cid": "cid1", "image": "img",
+                  "server_args": [], "mounts": []}
+        session = {
+            "status": "completed", "warnings": [], "prompt_tokens": 100,
+            "turns_planned": 21, "turns_attempted": 21,
+            "turns_succeeded": 21, "turns_failed": 0,
+            "turns_cancelled": 0, "passed": 21,
+            "cold_prefill_tok_s": 100.0}
+        out = self.dir / "recurrent_rung"
+        with patch("run.meminfo", return_value=mem), \
+                patch("run.snapshot", side_effect=fake_snapshot), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.launch_server", return_value=launch), \
+                patch("run.wait_ready"), \
+                patch("run.capture_logs", return_value=""), \
+                patch("run.run_window_session", return_value=session), \
+                patch("run.stop_server", side_effect=fake_stop_server):
+            rung = runner.run_one_rung(
+                model, 4096, kv_type="q4_0", out_dir=out,
+                other_load="none", managed=True)
+        self.assertEqual(rung["kv_total_mib"], 86.25)
+        self.assertEqual(rung["recurrent_total_mib"], 50.25)
 
     def test_attached_mode_full_session_and_save_responses(self):
         model = make_small_gguf(self.dir / "attached.gguf", context=32768)

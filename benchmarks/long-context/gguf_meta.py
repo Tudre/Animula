@@ -520,6 +520,7 @@ class RungObservation:
     min_avail_mib: float
     min_swap_free_mib: Optional[float]
     cold_prefill_tok_s: Optional[float]
+    recurrent_total_mib: float = 0.0
 
 
 @dataclasses.dataclass
@@ -609,12 +610,13 @@ class EmpiricalMemoryModel:
         elif len(ordered) == 1:
             stage = STAGE_EMPIRICAL_1PT
             obs = ordered[0]
-            slope = (obs.kv_total_mib / obs.window) if obs.window > 0 else 0.0
-            fixed_kv = 0.0
+            fixed_kv = max(0.0, float(obs.recurrent_total_mib))
+            linear_kv = max(0.0, float(obs.kv_total_mib) - fixed_kv)
+            slope = (linear_kv / obs.window) if obs.window > 0 else 0.0
             fixed_non_kv = max(obs.peak_used_mib - obs.kv_total_mib,
                                 self.total_file_size_mib)
-            projected_kv = slope * next_window
-            projected_peak = fixed_kv + projected_kv + fixed_non_kv
+            projected_kv = fixed_kv + slope * next_window
+            projected_peak = projected_kv + fixed_non_kv
         else:
             stage = STAGE_EMPIRICAL_2PT
             prev, last = ordered[-2], ordered[-1]
