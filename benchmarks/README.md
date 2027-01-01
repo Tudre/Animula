@@ -24,3 +24,6 @@ grandfathered under `protocol_version: 1` without backfilling unmeasured
 fields. The original `llm-decode/run.py` and `analyze.py` implement v1.
 The Nanbeige DFlash2 component benchmark uses the v2 collector
 `llm-decode/dflash2.py` and `analyze_dflash2.py`.
+The model-agnostic orchestrator long-context suite (`orch-lc-v1`, 4k–128k,
+dynamic GGUF + empirical memory estimation, local Optima export) lives in
+`long-context/`; see `long-context/README.md`.
