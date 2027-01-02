@@ -222,9 +222,24 @@ def _as_optional_int(value) -> Optional[int]:
 
 def _as_head_count_kv(value, fallback: int) -> int | list[int]:
     if isinstance(value, list):
-        vals = [_as_int(v, 0) for v in value if not isinstance(v, (dict,))]
-        vals = [v for v in vals if v > 0]
-        if vals:
+        vals: list[int] = []
+        for v in value:
+            if isinstance(v, (dict,)):
+                continue
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(
+                    f"invalid attention.head_count_kv entry: {v!r} "
+                    "(expected non-negative integers)")
+            if v < 0:
+                raise ValueError(
+                    f"invalid attention.head_count_kv entry: {v!r} "
+                    "(negative KV head count)")
+            vals.append(v)
+        # Preserve per-layer 0 entries: hybrid architectures such as LFM3
+        # encode non-KV short-convolution/recurrent layers as 0 KV heads, so
+        # dropping them shifts the layer indices and overestimates KV cache.
+        # Only fall back when the list is empty or entirely non-positive.
+        if vals and any(v > 0 for v in vals):
             return vals
         return fallback
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -263,6 +278,11 @@ def extract_model_spec(path: Path) -> ModelSpec:
     fallback_kv = head_count if head_count > 0 else 1
     head_count_kv = _as_head_count_kv(
         structural("attention.head_count_kv"), fallback_kv)
+    if (isinstance(head_count_kv, list) and block_count > 0
+            and len(head_count_kv) != block_count):
+        raise ValueError(
+            f"{path}: attention.head_count_kv has {len(head_count_kv)} "
+            f"entries but block_count is {block_count}")
     default_dim = embedding_length // head_count if head_count else 0
     raw_key_len = _as_optional_int(structural("attention.key_length"))
     raw_val_len = _as_optional_int(structural("attention.value_length"))
@@ -325,6 +345,10 @@ def _layer_kv_heads(spec: ModelSpec, layer: int) -> int:
     if isinstance(hk, list):
         if not hk:
             return spec.head_count
+        if spec.block_count > 0 and len(hk) != spec.block_count:
+            raise ValueError(
+                f"head_count_kv has {len(hk)} entries but block_count is "
+                f"{spec.block_count}")
         return int(hk[layer]) if layer < len(hk) else int(hk[layer % len(hk)])
     return int(hk)
 
@@ -521,6 +545,24 @@ class RungObservation:
     min_swap_free_mib: Optional[float]
     cold_prefill_tok_s: Optional[float]
     recurrent_total_mib: float = 0.0
+    # Host used memory immediately before this rung launched (idle baseline)
+    # and the rung's own allocation above that baseline.  Optional so older
+    # observations/tests stay compatible; when present, predict_fit accounts
+    # for memory retained after earlier rungs.
+    obs_start_used_mib: Optional[float] = None
+    model_overhead_mib: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if (self.model_overhead_mib is None
+                and self.obs_start_used_mib is not None):
+            self.model_overhead_mib = max(
+                0.0, float(self.peak_used_mib)
+                - float(self.obs_start_used_mib))
+        if (self.obs_start_used_mib is None
+                and self.model_overhead_mib is not None):
+            self.obs_start_used_mib = max(
+                0.0, float(self.peak_used_mib)
+                - float(self.model_overhead_mib))
 
 
 @dataclasses.dataclass
@@ -589,6 +631,8 @@ class EmpiricalMemoryModel:
 
     def predict_fit(self, next_window: int, start_mem_avail_mib: float,
                      start_mem_total_mib: float, *,
+                     cur_avail_mib: Optional[float] = None,
+                     cur_total_mib: Optional[float] = None,
                      memory_cap_mib: float = 7100.0,
                      min_avail_mib: float = 512.0,
                      safety_margin_mib: float = 640.0) -> FitEstimate:
@@ -596,6 +640,11 @@ class EmpiricalMemoryModel:
             raise ValueError("next_window must be positive")
         baseline_used = max(0.0, float(start_mem_total_mib) -
                              float(start_mem_avail_mib))
+        live_total = (float(cur_total_mib) if cur_total_mib is not None
+                       else float(start_mem_total_mib))
+        live_avail = (float(cur_avail_mib) if cur_avail_mib is not None
+                       else float(start_mem_avail_mib))
+        live_used = max(0.0, live_total - live_avail)
         ordered = self._ordered()
         fixed_kv: Optional[float]
         slope: Optional[float]
@@ -606,31 +655,54 @@ class EmpiricalMemoryModel:
             fixed_kv = None
             slope = None
             fixed_non_kv = self.total_file_size_mib + self.runtime_overhead_mib
-            projected_peak = baseline_used + fixed_non_kv + projected_kv
-        elif len(ordered) == 1:
-            stage = STAGE_EMPIRICAL_1PT
-            obs = ordered[0]
-            fixed_kv = max(0.0, float(obs.recurrent_total_mib))
-            linear_kv = max(0.0, float(obs.kv_total_mib) - fixed_kv)
-            slope = (linear_kv / obs.window) if obs.window > 0 else 0.0
-            fixed_non_kv = max(obs.peak_used_mib - obs.kv_total_mib,
-                                self.total_file_size_mib)
-            projected_kv = fixed_kv + slope * next_window
-            projected_peak = projected_kv + fixed_non_kv
+            projected_peak = live_used + fixed_non_kv + projected_kv
+            projected_avail = live_total - projected_peak
         else:
-            stage = STAGE_EMPIRICAL_2PT
-            prev, last = ordered[-2], ordered[-1]
-            delta_w = last.window - prev.window
-            if delta_w > 0:
-                slope = max(0.0, (last.kv_total_mib - prev.kv_total_mib) / delta_w)
+            if len(ordered) == 1:
+                stage = STAGE_EMPIRICAL_1PT
+                obs = ordered[0]
+                fixed_kv = max(0.0, float(obs.recurrent_total_mib))
+                linear_kv = max(0.0, float(obs.kv_total_mib) - fixed_kv)
+                slope = (linear_kv / obs.window) if obs.window > 0 else 0.0
+                fixed_non_kv = max(obs.peak_used_mib - obs.kv_total_mib,
+                                    self.total_file_size_mib)
+                projected_kv = fixed_kv + slope * next_window
+                projected_peak = projected_kv + fixed_non_kv
             else:
-                slope = 0.0
-            fixed_kv = max(0.0, last.kv_total_mib - slope * last.window)
-            fixed_non_kv = max(
-                obs.peak_used_mib - obs.kv_total_mib for obs in ordered)
-            projected_kv = fixed_kv + slope * next_window
-            projected_peak = projected_kv + fixed_non_kv
-        projected_avail = float(start_mem_total_mib) - projected_peak
+                stage = STAGE_EMPIRICAL_2PT
+                prev, last = ordered[-2], ordered[-1]
+                delta_w = last.window - prev.window
+                if delta_w > 0:
+                    slope = max(0.0, (last.kv_total_mib - prev.kv_total_mib)
+                                / delta_w)
+                else:
+                    slope = 0.0
+                fixed_kv = max(0.0, last.kv_total_mib - slope * last.window)
+                fixed_non_kv = max(
+                    obs.peak_used_mib - obs.kv_total_mib for obs in ordered)
+                projected_kv = fixed_kv + slope * next_window
+                projected_peak = projected_kv + fixed_non_kv
+            # Pair each observation with its own recorded idle baseline,
+            # compute its implied non-KV allocation above that baseline, and
+            # carry the most conservative (maximum) value forward.  Never
+            # subtract one rung's baseline from another rung's peak: retained
+            # idle memory (e.g. NvMap pool pages) is never assumed free.
+            non_kv_nets: list[float] = []
+            for obs in ordered:
+                start_ref = (
+                    float(obs.obs_start_used_mib)
+                    if obs.obs_start_used_mib is not None
+                    else baseline_used)
+                non_kv_nets.append(max(
+                    0.0,
+                    float(obs.peak_used_mib) - start_ref
+                    - float(obs.kv_total_mib)))
+            max_non_kv_net = max(non_kv_nets) if non_kv_nets else 0.0
+            projected_net_alloc = max_non_kv_net + projected_kv
+            projected_peak = live_used + projected_net_alloc
+            projected_avail = min(
+                live_total - projected_peak,
+                live_avail - projected_net_alloc)
         required_avail = float(min_avail_mib) + float(safety_margin_mib)
         cap_ok = projected_peak <= memory_cap_mib
         avail_ok = projected_avail >= required_avail

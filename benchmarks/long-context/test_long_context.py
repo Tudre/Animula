@@ -341,6 +341,31 @@ class GgufParsingTests(unittest.TestCase):
 # 2. Estimator / ladder
 # ---------------------------------------------------------------------------
 
+    def test_head_count_kv_rejects_negative_and_non_integer_entries(self):
+        with self.assertRaises(ValueError):
+            gguf_meta._as_head_count_kv([4, -1, 4], 4)
+        with self.assertRaises(ValueError):
+            gguf_meta._as_head_count_kv([4, True, 4], 4)
+        with self.assertRaises(ValueError):
+            gguf_meta._as_head_count_kv([4, 1.5, 4], 4)
+        # Zero entries remain valid (LFM3-style layers without KV).
+        self.assertEqual(gguf_meta._as_head_count_kv([0, 4, 0, 4], 4),
+                         [0, 4, 0, 4])
+
+    def test_head_count_kv_length_must_match_block_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = make_small_gguf(Path(td) / "bad_kv_len.gguf",
+                                      blocks=4, kv_heads=[2, 4, 2])
+            with self.assertRaisesRegex(ValueError, "head_count_kv"):
+                gguf_meta.extract_model_spec(model)
+        spec = gguf_meta.ModelSpec(
+            path="x", architecture="a", context_length=4096, block_count=4,
+            embedding_length=512, head_count=8, head_count_kv=[2, 4, 2],
+            key_length=64, value_length=64)
+        with self.assertRaisesRegex(ValueError, "head_count_kv"):
+            gguf_meta._layer_kv_heads(spec, 0)
+
+
 class EstimatorTests(unittest.TestCase):
     def make_spec(self, **kw):
         defaults = dict(
@@ -468,6 +493,71 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(
             slow.predict_fit(65536, 7000.0, 8000.0).recommended_timeout_s,
             1800)
+
+    def test_stage_b_reconciles_retained_idle_memory(self):
+        estimator = gguf_meta.EmpiricalMemoryModel(None, "f16")
+        estimator.add_observation(gguf_meta.RungObservation(
+            window=4096, kv_total_mib=100.0, peak_used_mib=3000.0,
+            min_avail_mib=5000.0, min_swap_free_mib=None,
+            cold_prefill_tok_s=None, obs_start_used_mib=1000.0))
+        # Same live used baseline as observation: allocation = 2100 MiB.
+        fit_clean = estimator.predict_fit(
+            8192, 7000.0, 8000.0, cur_avail_mib=7000.0, cur_total_mib=8000.0)
+        self.assertEqual(fit_clean.stage, gguf_meta.STAGE_EMPIRICAL_1PT)
+        self.assertAlmostEqual(fit_clean.projected_peak_mib, 3100.0, places=4)
+        self.assertAlmostEqual(fit_clean.projected_avail_mib, 4900.0, places=4)
+        # 2000 MiB retained idle memory (e.g. NvMap pool pages) must not be
+        # assumed free: the projected peak shifts up by exactly 2000 MiB.
+        fit_retained = estimator.predict_fit(
+            8192, 5000.0, 8000.0, cur_avail_mib=5000.0, cur_total_mib=8000.0)
+        self.assertAlmostEqual(fit_retained.projected_peak_mib, 5100.0, places=4)
+        self.assertAlmostEqual(fit_retained.projected_avail_mib, 2900.0, places=4)
+
+    def test_stage_b_two_point_pairs_each_observation_with_its_own_baseline(self):
+        # Regression for the Stage B two-point estimator baseline pairing:
+        # each observation's non-KV allocation must be measured above its
+        # OWN obs_start_used_mib, never another rung's baseline.
+        # obs1: start=1500, peak=4484, kv=84   -> non_kv_net = 2900
+        # obs2: start=2200, peak=4900, kv=168  -> non_kv_net = 2532
+        # slope = 84/4096 MiB/token, fixed_kv = 0; at 8192 projected_kv=168.
+        # max_non_kv_net = 2900 (NOT 4900 - 2200 = 2700).
+        estimator = gguf_meta.EmpiricalMemoryModel(None, "f16")
+        estimator.add_observation(gguf_meta.RungObservation(
+            window=4096, kv_total_mib=84.0, peak_used_mib=4484.0,
+            min_avail_mib=5000.0, min_swap_free_mib=None,
+            cold_prefill_tok_s=None, obs_start_used_mib=1500.0))
+        estimator.add_observation(gguf_meta.RungObservation(
+            window=8192, kv_total_mib=168.0, peak_used_mib=4900.0,
+            min_avail_mib=5000.0, min_swap_free_mib=None,
+            cold_prefill_tok_s=None, obs_start_used_mib=2200.0))
+        fit = estimator.predict_fit(
+            8192, 3900.0, 7482.0, cur_avail_mib=3900.0, cur_total_mib=7482.0)
+        self.assertEqual(fit.stage, gguf_meta.STAGE_EMPIRICAL_2PT)
+        self.assertAlmostEqual(fit.projected_kv_mib, 168.0, places=4)
+        # cur_used=3582; net alloc = 2900 + 168 = 3068; peak = 3582+3068=6650.
+        self.assertAlmostEqual(fit.projected_peak_mib, 6650.0, places=4)
+        self.assertAlmostEqual(fit.projected_avail_mib, 832.0, places=4)
+        self.assertFalse(fit.fits)
+        self.assertIn("insufficient_available_memory", fit.reason)
+
+        # Exact observations from the re-check review: obs1 (1500, 4500, 100)
+        # and obs2 (2200, 4900, 200) -> max_non_kv_net=2900 (not 2700).
+        est2 = gguf_meta.EmpiricalMemoryModel(None, "f16")
+        est2.add_observation(gguf_meta.RungObservation(
+            window=4096, kv_total_mib=100.0, peak_used_mib=4500.0,
+            min_avail_mib=5000.0, min_swap_free_mib=None,
+            cold_prefill_tok_s=None, obs_start_used_mib=1500.0))
+        est2.add_observation(gguf_meta.RungObservation(
+            window=8192, kv_total_mib=200.0, peak_used_mib=4900.0,
+            min_avail_mib=5000.0, min_swap_free_mib=None,
+            cold_prefill_tok_s=None, obs_start_used_mib=2200.0))
+        fit2 = est2.predict_fit(
+            8192, 3900.0, 7482.0, cur_avail_mib=3900.0, cur_total_mib=7482.0)
+        # net alloc = 2900 + 200 = 3100; peak = 3582 + 3100 = 6682;
+        # avail = min(7482-6682, 3900-3100) = 800 (< 1152 reserve).
+        self.assertAlmostEqual(fit2.projected_peak_mib, 6682.0, places=4)
+        self.assertAlmostEqual(fit2.projected_avail_mib, 800.0, places=4)
+        self.assertFalse(fit2.fits)
 
     def test_ladder_and_midpoint(self):
         self.assertEqual(
@@ -1783,12 +1873,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(meta["temperature"], 0)
         self.assertEqual(meta["max_tokens"], 256)
 
-    def test_docker_stop_uses_no_timeout(self):
+    def test_docker_stop_bounded_timeout_and_kill_fallback(self):
+        # Clean stop: bounded 60 s grace, logs, then rm -f.
         calls = []
 
         def fake_check_output(cmd, **kwargs):
-            calls.append((list(cmd), kwargs.get("text"),
-                          kwargs.get("timeout")))
+            calls.append((list(cmd), kwargs.get("timeout")))
             return ""
 
         with tempfile.TemporaryDirectory() as td:
@@ -1796,16 +1886,260 @@ class RunnerTests(unittest.TestCase):
             with patch("run.subprocess.check_output",
                        side_effect=fake_check_output), \
                     patch("run.subprocess.run") as mock_run:
-                runner.stop_server("cid123", log_path)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][0],
-                         ["docker", "stop", "--timeout", "-1", "cid123"])
-        self.assertIsNone(calls[0][2])
-        self.assertEqual(calls[1][0], ["docker", "rm", "cid123"])
-        self.assertEqual(calls[1][2], 90)
-        self.assertEqual(mock_run.call_args[0][0],
-                         ["docker", "logs", "cid123"])
-        self.assertEqual(mock_run.call_args[1]["timeout"], 90)
+                warnings = runner.stop_server("cid123", log_path)
+            self.assertEqual(warnings, [])
+            self.assertEqual(calls, [
+                (["docker", "stop", "-t", "60", "cid123"], 90),
+                (["docker", "inspect", "-f",
+                  "{{.State.OOMKilled}} {{.State.ExitCode}}",
+                  "cid123"], 30),
+                (["docker", "rm", "-f", "cid123"], 90),
+            ])
+            self.assertEqual(mock_run.call_args[0][0],
+                             ["docker", "logs", "cid123"])
+            self.assertEqual(mock_run.call_args[1]["timeout"], 90)
+
+            # Graceful stop times out -> bounded kill fallback + warning.
+            calls.clear()
+
+            def timeout_on_stop(cmd, **kwargs):
+                calls.append((list(cmd), kwargs.get("timeout")))
+                if cmd[:2] == ["docker", "stop"]:
+                    raise runner.subprocess.TimeoutExpired(cmd, 90)
+                return ""
+
+            with patch("run.subprocess.check_output",
+                       side_effect=timeout_on_stop), \
+                    patch("run.subprocess.run"):
+                warnings = runner.stop_server("cid123", log_path)
+            self.assertIn("docker_stop_TimeoutExpired", warnings)
+            self.assertIn("docker_kill_fallback", warnings)
+            self.assertEqual(calls, [
+                (["docker", "stop", "-t", "60", "cid123"], 90),
+                (["docker", "kill", "cid123"], 30),
+                (["docker", "inspect", "-f",
+                  "{{.State.OOMKilled}} {{.State.ExitCode}}",
+                  "cid123"], 30),
+                (["docker", "rm", "-f", "cid123"], 90),
+            ])
+
+            # Docker OOM/137 state is surfaced as warnings before rm.
+            def oom_inspect(cmd, **kwargs):
+                if cmd[:2] == ["docker", "inspect"]:
+                    return "true 137 exited"
+                return ""
+
+            with patch("run.subprocess.check_output",
+                       side_effect=oom_inspect), \
+                    patch("run.subprocess.run"):
+                warnings = runner.stop_server("cid123", log_path)
+            self.assertIn("docker_oom_kill", warnings)
+            self.assertIn("docker_exit_137", warnings)
+
+    def test_head_count_kv_preserves_zero_entries_lfm3_geometry(self):
+        # LFM3-like 24-layer geometry: 12 conv layers (0 KV heads),
+        # 6 SWA layers (4 KV heads), 6 full-attention layers (4 KV heads).
+        pattern = ([False] * 12 + [True] * 6 + [False] * 6)
+        kv = [0] * 12 + [4] * 12
+        with tempfile.TemporaryDirectory() as td:
+            model = write_gguf(Path(td) / "lfm3like.gguf", [
+                ("general.architecture", 8, "lfm3"),
+                ("lfm3.context_length", 4, 262144),
+                ("lfm3.block_count", 4, 24),
+                ("lfm3.embedding_length", 4, 2048),
+                ("lfm3.attention.head_count", 4, 16),
+                ("lfm3.attention.head_count_kv", 9, (4, kv)),
+                ("lfm3.attention.key_length", 4, 128),
+                ("lfm3.attention.value_length", 4, 128),
+                ("lfm3.attention.sliding_window", 4, 256),
+                ("lfm3.attention.sliding_window_pattern", 9, (7, pattern)),
+            ])
+            spec = gguf_meta.extract_model_spec(model)
+        self.assertEqual(spec.head_count_kv, kv)
+        self.assertEqual(spec.head_count_kv[:12], [0] * 12)
+        for layer in range(12):
+            self.assertEqual(gguf_meta._layer_kv_heads(spec, layer), 0)
+        for layer in range(12, 24):
+            self.assertEqual(gguf_meta._layer_kv_heads(spec, layer), 4)
+        # Linear slope: 6 full-attention layers * 4 KV heads * 256 dim * 2 B
+        # = 12 KiB/token (NOT the 48 KiB/token you get if zeros are dropped
+        # and the 4-head layers are spread across all 24 layers).
+        est_16k = gguf_meta.estimate_static_kv_mib(spec, 16384, "f16")
+        est_32k = gguf_meta.estimate_static_kv_mib(spec, 32768, "f16")
+        slope_bytes = (est_32k - est_16k) * 1024 * 1024 / 16384
+        self.assertAlmostEqual(slope_bytes, 12 * 1024, places=3)
+        self.assertAlmostEqual(slope_bytes, 12288.0, places=3)
+        self.assertNotAlmostEqual(slope_bytes, 48 * 1024, places=3)
+        # 6 SWA layers * 4 heads * 256 dim * 2 B * 256 window = 3 MiB fixed.
+        fixed_bytes = 6 * 4 * (128 + 128) * 2 * 256
+        expected_32k = (32768 * 12288 + fixed_bytes) / (1024 * 1024)
+        self.assertAlmostEqual(est_32k, expected_32k, places=4)
+
+    def test_continue_on_sanity_fail_advances_ladder(self):
+        model = make_small_gguf(self.dir / "sanity_ladder.gguf",
+                                 context=32768)
+        calls = []
+
+        def fake_run_one_rung(model_path, window, **kwargs):
+            calls.append(window)
+            if window == 4096:
+                return {
+                    "window": window, "status": "failed",
+                    "run_status": "failed",
+                    "jsonl": f"rung-{window}.jsonl",
+                    "log": f"rung-{window}.log",
+                    "kv_total_mib": 100.0, "peak_used_mib": 2000.0,
+                    "min_avail_mib": 6000.0,
+                    "min_swap_free_mib": 1900.0,
+                    "cold_prefill_tok_s": 500.0,
+                    "warnings": ["reasoning_leak",
+                                  "turn_3_reasoning_leak"],
+                    "abort": [], "exception_reason": None,
+                    "turns_planned": 21, "turns_attempted": 21,
+                    "turns_succeeded": 20, "turns_failed": 1,
+                    "turns_cancelled": 0, "all_offloaded": True,
+                }
+            return {
+                "window": window, "status": "passed",
+                "run_status": "completed",
+                "jsonl": f"rung-{window}.jsonl",
+                "log": f"rung-{window}.log",
+                "kv_total_mib": 200.0, "peak_used_mib": 2500.0,
+                "min_avail_mib": 5500.0,
+                "min_swap_free_mib": 1900.0,
+                "cold_prefill_tok_s": 500.0, "warnings": [],
+                "abort": [], "exception_reason": None,
+                "turns_planned": 21, "turns_attempted": 21,
+                "turns_succeeded": 21, "turns_failed": 0,
+                "turns_cancelled": 0, "all_offloaded": True,
+            }
+
+        # Without the flag, a sanity-failing rung stops the ladder.
+        with patch("run.meminfo",
+                   return_value=make_mem(8192, 8192, 0, 0)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_run_one_rung):
+            stopped = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "sanity_off",
+                other_load="none", kv_type="q4_0", managed=True)
+        self.assertEqual([r["window"] for r in stopped["rungs"]], [4096])
+        self.assertEqual(calls, [4096])
+
+        # With the flag, the ladder advances and still records the failure.
+        calls.clear()
+        with patch("run.meminfo",
+                   return_value=make_mem(8192, 8192, 0, 0)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_run_one_rung):
+            result = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "sanity_on",
+                other_load="none", kv_type="q4_0", managed=True,
+                continue_on_sanity_fail=True)
+        self.assertEqual([r["window"] for r in result["rungs"]],
+                         [4096, 8192, 16384, 32768])
+        first = result["rungs"][0]
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["run_status"], "failed")
+        self.assertEqual(first["turns_failed"], 1)
+        self.assertEqual(first["warnings"],
+                         ["reasoning_leak", "turn_3_reasoning_leak"])
+        self.assertEqual(first["estimator_stage_before"], "static_prior")
+        self.assertEqual(result["rungs"][1]["estimator_stage_before"],
+                         "empirical_1pt")
+
+        # A blocking capacity warning still stops the ladder even with flag.
+        calls.clear()
+
+        def fake_low_memory(model_path, window, **kwargs):
+            calls.append(window)
+            return {
+                "window": window, "status": "failed",
+                "run_status": "failed",
+                "jsonl": f"rung-{window}.jsonl",
+                "log": f"rung-{window}.log",
+                "kv_total_mib": 100.0, "peak_used_mib": 2000.0,
+                "min_avail_mib": 400.0,
+                "min_swap_free_mib": 1900.0,
+                "cold_prefill_tok_s": 500.0,
+                "warnings": ["low_memory"],
+                "abort": [], "exception_reason": None,
+                "turns_planned": 21, "turns_attempted": 21,
+                "turns_succeeded": 21, "turns_failed": 0,
+                "turns_cancelled": 0,
+            }
+
+        with patch("run.meminfo",
+                   return_value=make_mem(8192, 8192, 0, 0)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_low_memory):
+            blocked = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "sanity_blocked",
+                other_load="none", kv_type="q4_0", managed=True,
+                continue_on_sanity_fail=True)
+        self.assertEqual([r["window"] for r in blocked["rungs"]], [4096])
+
+    def test_launch_server_injects_watchdog_env_flags(self):
+        model = make_small_gguf(self.dir / "cgroup.gguf", context=32768)
+        captured = {}
+
+        def fake_docker(*args, **kwargs):
+            captured["args"] = list(args)
+            return "cid-wd"
+
+        env = {
+            "ANIMULA_WATCHDOG_DOCKER_MEM": "4600m",
+            "ANIMULA_WATCHDOG_DOCKER_SWAP": "4728m",
+            "ANIMULA_WATCHDOG_DOCKER_OOM_ADJ": "500",
+            "ANIMULA_WATCHDOG_DOCKER_LABEL": "animula.watchdog.run=test123",
+        }
+        with patch.dict("os.environ", env, clear=False), \
+                patch("run.docker", side_effect=fake_docker):
+            launch = runner.launch_server(model, 4096, "f16")
+        self.assertEqual(launch["cid"], "cid-wd")
+        args = captured["args"]
+        self.assertEqual(args[args.index("--memory") + 1], "4600m")
+        self.assertEqual(args[args.index("--memory-swap") + 1], "4728m")
+        self.assertEqual(args[args.index("--oom-score-adj") + 1], "500")
+        self.assertEqual(args[args.index("--label") + 1],
+                         "animula.watchdog.run=test123")
+        # Absent env vars must not inject flags.
+        captured.clear()
+        clean_env = {k: v for k, v in __import__("os").environ.items()
+                     if not k.startswith("ANIMULA_WATCHDOG_DOCKER_")}
+        with patch.dict("os.environ", clean_env, clear=True), \
+                patch("run.docker", side_effect=fake_docker):
+            runner.launch_server(model, 4096, "f16")
+        self.assertNotIn("--memory", captured["args"])
+        self.assertNotIn("--memory-swap", captured["args"])
+        self.assertNotIn("--oom-score-adj", captured["args"])
+        self.assertNotIn("--label", captured["args"])
+
+    def test_min_preload_avail_mib_flag_and_preflight(self):
+        args = runner.parse_args(["--dry-run-plan",
+                                   "--model-path", "m.gguf"])
+        self.assertAlmostEqual(args.min_preload_avail_mib,
+                                4_900_000 / 1024.0, places=6)
+        args2 = runner.parse_args(["--min-preload-avail-mib", "4000"])
+        self.assertEqual(args2.min_preload_avail_mib, 4000.0)
+        with patch("run.docker", return_value=""), \
+                patch("run.read_first_line", return_value="0"), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.meminfo",
+                      return_value=make_mem(8192, 4784, 0, 0)):
+            with self.assertRaisesRegex(RuntimeError,
+                                         "insufficient pre-load memory"):
+                runner.preflight_checks(min_avail_mib=4785.0)
+            runner.preflight_checks(min_avail_mib=4000.0)
 
     def test_abort_list_checked_mid_turn(self):
         rec = FakeRecorder()
@@ -2178,6 +2512,347 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(result["rungs"]), 1)
         self.assertEqual(result["rungs"][0]["status"], "failed")
         self.assertEqual(result["rungs"][0]["run_status"], "failed")
+
+    def test_lfm3_interleaved_actual_head_count_kv_geometry(self):
+        # Actual LFM3 layout: 13 short-conv layers with 0 KV heads interleaved
+        # with 5 SWA + 6 full-attention layers (4 KV heads each).
+        kv = [0, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4,
+              0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0]
+        self.assertEqual(len(kv), 24)
+        self.assertEqual(kv.count(0), 13)
+        pattern = [False] * 24
+        for idx in (4, 8, 12, 16, 20):
+            pattern[idx] = True
+        with tempfile.TemporaryDirectory() as td:
+            model = write_gguf(Path(td) / "lfm3-interleaved.gguf", [
+                ("general.architecture", 8, "lfm3"),
+                ("lfm3.context_length", 4, 131072),
+                ("lfm3.block_count", 4, 24),
+                ("lfm3.embedding_length", 4, 2048),
+                ("lfm3.attention.head_count", 4, 16),
+                ("lfm3.attention.head_count_kv", 9, (4, kv)),
+                ("lfm3.attention.key_length", 4, 128),
+                ("lfm3.attention.value_length", 4, 128),
+                ("lfm3.attention.sliding_window", 4, 256),
+                ("lfm3.attention.sliding_window_pattern", 9, (7, pattern)),
+            ])
+            spec = gguf_meta.extract_model_spec(model)
+        self.assertEqual(spec.head_count_kv, kv)
+        est_16k = gguf_meta.estimate_static_kv_mib(spec, 16384, "f16")
+        est_32k = gguf_meta.estimate_static_kv_mib(spec, 32768, "f16")
+        slope_bytes = (est_32k - est_16k) * 1024 * 1024 / 16384
+        self.assertAlmostEqual(slope_bytes, 12 * 1024, places=3)
+        fixed_bytes = 5 * 4 * (128 + 128) * 2 * 256
+        expected_32k = (32768 * 12288 + fixed_bytes) / (1024 * 1024)
+        self.assertAlmostEqual(est_32k, expected_32k, places=4)
+
+    def test_continue_on_sanity_fail_strict_ceiling_and_warnings(self):
+        base = {
+            "window": 4096, "status": "failed", "run_status": "failed",
+            "jsonl": "x.jsonl", "log": "x.log",
+            "kv_total_mib": 100.0, "peak_used_mib": 2000.0,
+            "min_avail_mib": 6000.0, "min_swap_free_mib": 1900.0,
+            "cold_prefill_tok_s": 500.0, "abort": [],
+            "exception_reason": None, "turns_planned": 21,
+            "turns_attempted": 21, "turns_succeeded": 0,
+            "turns_failed": 21, "turns_cancelled": 0,
+            "all_offloaded": True,
+            "warnings": ["empty", "turn_0_empty"],
+        }
+        # 21/21 failed turns are rejected even with the flag.
+        self.assertFalse(runner._rung_feeds_estimator(
+            base, continue_on_sanity_fail=True))
+        # Empty warnings are rejected.
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(base, turns_failed=1, turns_succeeded=20, warnings=[]),
+            continue_on_sanity_fail=True))
+        # <= 10/21 pure recognized sanity failures advance.
+        allowed = dict(base, turns_failed=10, turns_succeeded=11,
+                        warnings=["reasoning_leak",
+                                  "turn_3_reasoning_leak"])
+        self.assertTrue(runner._rung_feeds_estimator(
+            allowed, continue_on_sanity_fail=True))
+        self.assertFalse(runner._rung_feeds_estimator(
+            allowed, continue_on_sanity_fail=False))
+        # 11/21 exceeds the default 0.5 fraction ceiling.
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(allowed, turns_failed=11, turns_succeeded=10),
+            continue_on_sanity_fail=True))
+        # Any blocking/unknown warning stops the ladder.
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(allowed, warnings=["reasoning_leak", "low_memory"]),
+            continue_on_sanity_fail=True))
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(allowed, warnings=["reasoning_leak", "unknown_warning"]),
+            continue_on_sanity_fail=True))
+        # Cancelled turns or missing offload verification stop the ladder.
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(allowed, turns_cancelled=1, turns_attempted=20),
+            continue_on_sanity_fail=True))
+        self.assertFalse(runner._rung_feeds_estimator(
+            dict(allowed, all_offloaded=False),
+            continue_on_sanity_fail=True))
+
+    def test_per_rung_live_memory_drop_skips_main_and_midpoint(self):
+        model = make_small_gguf(self.dir / "live_mem.gguf", context=32768)
+        live = {"avail": 8192.0}
+        calls = []
+
+        def fake_meminfo():
+            return make_mem(8192, live["avail"], 2048, 1900)
+
+        def fake_run_one_rung(model_path, window, **kwargs):
+            calls.append(window)
+            live["avail"] = 900.0  # retained memory after the first rung
+            return {
+                "window": window, "status": "passed",
+                "run_status": "completed",
+                "jsonl": f"r-{window}.jsonl", "log": f"r-{window}.log",
+                "start_mem_avail_mib": 8192.0,
+                "start_mem_total_mib": 8192.0,
+                "start_mem_used_mib": 0.0,
+                "kv_total_mib": 100.0, "peak_used_mib": 3500.0,
+                "min_avail_mib": 4692.0, "min_swap_free_mib": 1900.0,
+                "cold_prefill_tok_s": 500.0, "warnings": [],
+                "abort": [], "exception_reason": None,
+                "turns_planned": 21, "turns_attempted": 21,
+                "turns_succeeded": 21, "turns_failed": 0,
+                "turns_cancelled": 0, "all_offloaded": True,
+            }
+
+        with patch("run.meminfo", side_effect=fake_meminfo), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.docker", return_value=""), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_run_one_rung), \
+                patch("run.time.sleep", return_value=None):
+            result = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "live_mem_out",
+                other_load="none", kv_type="q4_0", managed=True)
+        self.assertEqual(calls, [4096])
+        self.assertEqual([r["window"] for r in result["rungs"]],
+                         [4096, 8192, 6144])
+        self.assertEqual(result["rungs"][1]["status"],
+                         "skipped_by_estimator")
+        self.assertEqual(result["rungs"][1]["reason"],
+                         "insufficient_live_headroom")
+        self.assertEqual(result["rungs"][2]["window"], 6144)
+        self.assertTrue(result["rungs"][2].get("midpoint"))
+        self.assertEqual(result["rungs"][2]["reason"],
+                         "insufficient_live_headroom")
+
+    def test_low_swap_preflight_skips_ladder(self):
+        model = make_small_gguf(self.dir / "low_swap.gguf", context=32768)
+        calls = []
+        with patch("run.meminfo",
+                   return_value=make_mem(8192, 8192, 2048, 500)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.docker", return_value=""), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung",
+                      side_effect=lambda *a, **k: calls.append(a)), \
+                patch("run.time.sleep", return_value=None):
+            result = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "low_swap_out",
+                other_load="none", kv_type="q4_0", managed=True)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(result["rungs"]), 1)
+        self.assertEqual(result["rungs"][0]["reason"],
+                         "low_swap_preflight")
+
+    def test_draft_context_clipping_and_spec_draft_ngl(self):
+        model = make_small_gguf(self.dir / "target131.gguf", context=131072)
+        draft = make_small_gguf(self.dir / "draft128.gguf", context=128000)
+        with patch("run.meminfo",
+                   return_value=make_mem(8192, 7000, 0, 0)), \
+                patch("run.docker",
+                      side_effect=AssertionError("docker must not be called")):
+            plan = runner.dry_run_plan(model, draft)
+        self.assertEqual(plan["native_context_length"], 131072)
+        self.assertEqual(plan["draft_native_context_length"], 128000)
+        self.assertEqual(plan["effective_context_length"], 128000)
+        self.assertEqual(plan["context_length"], 128000)
+        self.assertEqual(max(plan["ladder"]), 65536)
+        args = runner.build_server_args(
+            4096, "f16", draft, "f16",
+            draft_container_path="/draft-models/draft128.gguf")
+        idx = args.index("--spec-draft-model")
+        self.assertEqual(args[idx:idx + 4],
+                         ["--spec-draft-model",
+                          "/draft-models/draft128.gguf",
+                          "--spec-draft-ngl", "999"])
+
+    def _run_admission(self, *, docker_return="", docker_error=None,
+                        mem=None, gpu_load="0",
+                        min_preload_avail_mib=None,
+                        timeout_s=15.0):
+        estimator = gguf_meta.EmpiricalMemoryModel(None, "f16")
+        clock = {"t": 1000.0, "sleeps": 0}
+
+        def monotonic():
+            return clock["t"]
+
+        def sleep(seconds):
+            clock["sleeps"] += 1
+            clock["t"] += max(float(seconds), 1.0)
+
+        docker_calls = []
+
+        def fake_docker(*args, **kwargs):
+            docker_calls.append(args)
+            if docker_error is not None:
+                raise docker_error
+            return docker_return
+
+        with patch("run.docker", side_effect=fake_docker), \
+                patch("run.meminfo",
+                      return_value=mem or make_mem(8192, 7000, 2048, 1900)), \
+                patch("run.read_first_line", return_value=gpu_load), \
+                patch("run.time.monotonic", side_effect=monotonic), \
+                patch("run.time.sleep", side_effect=sleep):
+            result = runner._wait_and_admit_rung(
+                estimator, 4096, managed=True, timeout_s=timeout_s,
+                min_preload_avail_mib=min_preload_avail_mib)
+        return result, clock, docker_calls
+
+    def test_wait_and_admit_rejects_foreign_container_and_busy_gpu(self):
+        (admitted, reason, fit, live), clock, calls = self._run_admission(
+            docker_return="abc123\n", gpu_load="42")
+        self.assertFalse(admitted)
+        self.assertEqual(reason, "external_container_running")
+        self.assertIsNone(fit)
+        self.assertGreater(len(calls), 1)
+        self.assertGreaterEqual(clock["t"] - 1000.0, 15.0)
+        self.assertEqual(live["avail_mib"], 7000.0)
+
+        (admitted2, reason2, fit2, _live2), _clock2, _calls2 = (
+            self._run_admission(docker_return="", gpu_load="42"))
+        self.assertFalse(admitted2)
+        self.assertEqual(reason2, "gpu_busy")
+        self.assertIsNone(fit2)
+
+    def test_wait_and_admit_rejects_docker_discovery_error(self):
+        err = __import__("subprocess").CalledProcessError(1, ["docker"])
+        (admitted, reason, fit, _live), clock, calls = self._run_admission(
+            docker_error=err, gpu_load="0",
+            mem=make_mem(8192, 7000, 2048, 1900))
+        self.assertFalse(admitted)
+        self.assertEqual(reason, "docker_discovery_failed")
+        self.assertIsNone(fit)
+        self.assertGreater(len(calls), 1)
+        self.assertGreaterEqual(clock["t"] - 1000.0, 15.0)
+
+    def test_wait_and_admit_rejects_continuously_declining_memory(self):
+        # Available memory declines continuously from 5500 MiB to 4450 MiB at
+        # 70 MiB/s across the 15 s recovery window. Each 1 s sample drops by
+        # 70 MiB (> 64 MiB settle tolerance), so memory never settles: the
+        # rung must be rejected as memory_not_settled, never admitted.
+        estimator = gguf_meta.EmpiricalMemoryModel(None, "f16")
+        clock = {"t": 1000.0, "sleeps": 0}
+
+        def monotonic():
+            return clock["t"]
+
+        def sleep(seconds):
+            clock["sleeps"] += 1
+            clock["t"] += max(float(seconds), 1.0)
+
+        def declining_meminfo():
+            elapsed = max(0.0, clock["t"] - 1000.0)
+            avail = max(4450.0, 5500.0 - 70.0 * elapsed)
+            return make_mem(8192, avail, 2048, 1900)
+
+        with patch("run.docker", return_value=""), \
+                patch("run.meminfo", side_effect=declining_meminfo), \
+                patch("run.read_first_line", return_value="0"), \
+                patch("run.time.monotonic", side_effect=monotonic), \
+                patch("run.time.sleep", side_effect=sleep):
+            admitted, reason, fit, live = runner._wait_and_admit_rung(
+                estimator, 4096, managed=True, timeout_s=15.0)
+
+        self.assertFalse(admitted)
+        self.assertEqual(reason, "memory_not_settled")
+        self.assertIsNone(fit)
+        self.assertEqual(live["avail_mib"], 4450.0)
+        self.assertEqual(clock["sleeps"], 15)
+
+    def test_wait_and_admit_rejects_below_preload_floor(self):
+        (admitted, reason, fit, live), clock, calls = self._run_admission(
+            docker_return="", gpu_load="0",
+            mem=make_mem(8192, 3700, 2048, 1900),
+            min_preload_avail_mib=4000.0)
+        self.assertFalse(admitted)
+        self.assertEqual(reason, "below_preload_floor")
+        self.assertIsNone(fit)
+        self.assertEqual(live["avail_mib"], 3700.0)
+        self.assertGreater(len(calls), 1)
+        # Same 3700 MiB is admitted only when no floor is supplied.
+        (admitted2, reason2, fit2, _live2), _c2, _calls2 = (
+            self._run_admission(docker_return="", gpu_load="0",
+                                 mem=make_mem(8192, 3700, 2048, 1900)))
+        self.assertTrue(admitted2)
+        self.assertIsNone(reason2)
+        self.assertIsNotNone(fit2)
+
+    def test_run_ladder_propagates_min_preload_floor_to_main_and_midpoint(self):
+        model = make_small_gguf(self.dir / "floor_ladder.gguf",
+                                 context=32768)
+        admit_calls = []
+
+        def fake_admit(estimator, window_value, **kwargs):
+            admit_calls.append((window_value, kwargs.get("min_preload_avail_mib")))
+            if window_value == 4096:
+                return True, None, estimator.predict_fit(
+                    4096, 7000.0, 8192.0), {"avail_mib": 7000.0,
+                                              "total_mib": 8192.0,
+                                              "swap_free_mib": 1900.0}
+            return False, "below_preload_floor", None, {
+                "avail_mib": 3700.0, "total_mib": 7482.0,
+                "swap_free_mib": 1900.0}
+
+        def fake_run_one_rung(model_path, window, **kwargs):
+            return {
+                "window": window, "status": "passed",
+                "run_status": "completed",
+                "jsonl": f"r-{window}.jsonl", "log": f"r-{window}.log",
+                "start_mem_avail_mib": 7000.0,
+                "start_mem_total_mib": 8192.0,
+                "start_mem_used_mib": 1192.0,
+                "kv_total_mib": 100.0, "peak_used_mib": 2000.0,
+                "min_avail_mib": 6000.0, "min_swap_free_mib": 1900.0,
+                "cold_prefill_tok_s": 500.0, "warnings": [],
+                "abort": [], "exception_reason": None,
+                "turns_planned": 21, "turns_attempted": 21,
+                "turns_succeeded": 21, "turns_failed": 0,
+                "turns_cancelled": 0, "all_offloaded": True,
+            }
+
+        with patch("run._wait_and_admit_rung", side_effect=fake_admit), \
+                patch("run.meminfo",
+                      return_value=make_mem(8192, 7000, 2048, 1900)), \
+                patch("run.power_mode",
+                      return_value={"id": 2, "name": "MAXN_SUPER"}), \
+                patch("run.extract_model_spec",
+                      side_effect=lambda p: gguf_meta.extract_model_spec(p)), \
+                patch("run.run_one_rung", side_effect=fake_run_one_rung):
+            result = runner.run_ladder(
+                model_path=model, out_dir=self.dir / "floor_ladder_out",
+                other_load="none", kv_type="q4_0", managed=True,
+                min_preload_avail_mib=4000.0)
+        self.assertEqual([w for w, _floor in admit_calls],
+                         [4096, 8192, 6144])
+        self.assertEqual({floor for _w, floor in admit_calls}, {4000.0})
+        self.assertEqual([r["window"] for r in result["rungs"]],
+                         [4096, 8192, 6144])
+        self.assertEqual(result["rungs"][1]["reason"],
+                         "below_preload_floor")
+        self.assertEqual(result["rungs"][2]["reason"],
+                         "below_preload_floor")
+        self.assertTrue(result["rungs"][2].get("midpoint"))
 
     def test_server_args_and_layout(self):
         model = self.dir / "a" / "model.gguf"
