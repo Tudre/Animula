@@ -4,11 +4,16 @@ Measures the LLM stage on its own, through `llama-server`'s OpenAI-compatible
 API, the way the pipeline calls it: one request at a time, a fixed spoken-style
 system prompt, temperature 0, streamed output. Method: `docs/methodology.md`.
 
+## Files
+
 | File | What it does |
 |---|---|
 | `serve.sh` | Starts `llama-server` in Docker for one named configuration; `serve.sh stop` removes it. |
 | `run.py` | Sends `prompts.txt` (24 prompts) once each and writes a JSONL event stream. No arithmetic. |
 | `analyze.py` | Reads JSONL, drops the first turn, writes one CSV row per run with p50/p90/p99. |
+| `lfm3_decode.py` | Protocol-v2 LFM3-1.7B collector (target quant sweeps and DFlash2/DSpark drafters), smoke check and local summary. |
+| `analyze_lfm3.py` | Pure-stdlib protocol-v2 exporter for LFM3 runs; writes the 80-column DFlash2-compatible CSV schema. |
+| `test_lfm3_decode.py` | Stdlib unit tests for `lfm3_decode.py` and `analyze_lfm3.py`. |
 | `prompts.txt`, `system_prompt.txt` | The fixed prompt set and system prompt. |
 
 ## Original collector (protocol v1)
@@ -264,6 +269,121 @@ between first and last text chunks. This estimates delivered decode speed.
 Chunk boundaries can differ from token boundaries. The earlier DFlash2
 table uses server timings and prefix reuse. Separate prefill rates are
 blank here because the servers lack a common prefill timer.
+
+## LFM3-1.7B voice screen and drafters (protocol v2, component)
+
+`lfm3_decode.py` runs the 24 spoken prompts against the pinned b13499
+`llama-server` image for LFM3-1.7B QAD-Q4_0/Q4_K_M/Q6_K/Q8_0 and for
+DFlash2/DSpark drafters. It sends `enable_thinking: false` and
+`temperature: 0`, and writes a protocol-v2 JSONL stream without reply text.
+`analyze_lfm3.py` writes the same 80-column CSV schema as the Nanbeige4.3
+DFlash2 protocol-v2 table and reads the server `run.log` plus the watchdog
+`mem_trace.csv`/`watchdog.json` when present. `--model-source [LABEL=]SOURCE`
+replaces the collector's `local GGUF` placeholder with official Hugging Face
+provenance.
+
+```bash
+# One quant or drafter run (idle MAXN_SUPER device, model under $MODELS_DIR/lfm3)
+python3 benchmarks/llm-decode/lfm3_decode.py \
+  --model-path "$MODELS_DIR/lfm3/LFM3-1.7B-QAD-Q4_0.gguf" \
+  --label lfm3-1.7b-qad_q4_0 \
+  --out ../raw/lfm3-voice/qad_q4_0/run.jsonl
+
+# Protocol-v2 CSV (one row per run; --reference selects the greedy baseline)
+python3 benchmarks/llm-decode/analyze_lfm3.py \
+  ../raw/lfm3-voice/qad_q4_0/run.jsonl \
+  --reference ../raw/lfm3-voice/q8_0/run.jsonl \
+  --model-source 'lfm3-1.7b-qad_q4_0=LiquidAI/LFM3-1.7B-GGUF@cd0c74c575b5c416f3011b5b4c298077f26ca8c2' \
+  --out ../results/2027-01-02-llm-decode-lfm3-1.7b-voice-screen.csv
+```
+
+Unit tests (no model or GPU):
+
+```bash
+python3 -m unittest discover -s benchmarks/llm-decode -v
+```
+
+The model provenance below was verified locally from the Hugging Face download
+metadata; exact file revisions are in the GGUFs' `.cache/huggingface/download/*.metadata`:
+
+- Target: `LiquidAI/LFM3-1.7B-GGUF@cd0c74c575b5c416f3011b5b4c298077f26ca8c2`
+- DFlash2 draft: `LiquidAI/LFM3-1.7B-DFlash2-GGUF@d061c25fbbc1c516a1e0ff077e0195bf860d2277`
+- DSpark draft: `LiquidAI/LFM3-1.7B-DSpark-GGUF@b97c93b75ee67b3dc0d59aa81f30026581e99475`
+
+### 2027-01-02 — [LFM3-1.7B GGUF quant voice screen](../results/2027-01-02-llm-decode-lfm3-1.7b-voice-screen.csv)
+
+**Verdict: inconclusive.** JetPack 7.2, L4T R39.2.2, MAXN_SUPER.
+All four quants were much faster and smaller than the earlier Qwen3.5-4B Q4
+reference (232 ms TTFT, 15.38 tok/s decode, 2.60 s e2e, 5,934 MiB peak), but
+every quant emitted stray `</think>` text during replies despite
+`enable_thinking: false`. The fastest quant, QAD-Q4_0, reached **53.40 tok/s**
+p50 decode, **69.31 ms** TTFT p50, **1,189.97 ms** e2e p50 and **3,784.39 MiB**
+peak RAM. It failed output sanity on 2 of 23 warm turns (turns 12 and 19).
+
+Each row counts only successful warm turns (turn 0 cold is separate). Greedy
+matches compare exact reply digests against Q8_0 over the successful warm turns
+present in both runs (`greedy_compared`, 21 turns except Q4_K_M's 13).
+
+| Quant | Decode p50 (tok/s) | TTFT p50 (ms) | e2e p50 (ms) | Peak RAM (MiB) | Reasoning leaks | Greedy vs Q8_0 | Warnings |
+|---|---:|---:|---:|---:|---:|---:|---|
+| QAD-Q4_0 | 53.40 | 69.31 | 1,189.97 | 3,784.39 | 2/23 warm | 0/21 | greedy_mismatch, overcurrent_counter_changed, reasoning_leak |
+| Q4_K_M | 47.17 | 66.59 | 847.50 | 3,735.20 | 11 total (10 warm + turn 0) | 0/13 | cold_turn0_failed, greedy_mismatch, insufficient_samples, overcurrent_counter_changed, reasoning_leak |
+| Q6_K | 37.90 | 74.47 | 1,264.15 | 4,119.31 | 2/23 warm | 3/21 | greedy_mismatch, overcurrent_counter_changed, reasoning_leak |
+| Q8_0 | 28.74 | 79.90 | 1,713.72 | 4,578.91 | 2/23 warm | reference | overcurrent_counter_changed, reasoning_leak |
+
+Caveats:
+
+- Every run has `run_status=failed` because at least one turn failed output
+  sanity, and every run registered OC3 overcurrent counter changes. The leak
+  count is in `failure_counts_by_reason` and `warnings`.
+- Q4_K_M is not a valid speed comparison: 11 of 24 turns failed (including
+  cold turn 0), leaving only 13 successful warm turns. `analyze_lfm3.py`
+  marks it `insufficient_samples` and `cold_turn0_failed`; its lower e2e median
+  reflects the surviving easy turns. Compare QAD-Q4_0, Q6_K and Q8_0 instead.
+- Greedy parity against Q8_0 is poor (QAD-Q4_0 0/21, Q6_K 3/21). The
+  denominator excludes cold turn 0 and failed warm turns; it is not a general
+  answer-quality grade.
+- Before this can be used in the voice loop, the stray `</think>` behaviour
+  needs a stop-sequence or reasoning-stripping fix, and QAD-Q4_0 should be
+  re-measured against Q8_0 on the full 21 warm turns.
+
+### 2027-01-02 — [LFM3-1.7B + DFlash2 / DSpark drafters vs undrafted](../results/2027-01-02-llm-decode-lfm3-1.7b-drafters-dflash2-vs-dspark.csv)
+
+**Verdict: loss for every drafter.** JetPack 7.2, L4T R39.2.2, MAXN_SUPER.
+Target was LFM3-1.7B QAD-Q4_0; the A/B/A undrafted controls were tightly
+reproducible (53.51 and 53.48 tok/s p50; 21/21 greedy match). The best drafter,
+DFlash2 Q4_K_M with `--spec-draft-n-max 15`, reached **49.55 tok/s**
+(**-7.4%** against the undrafted mean of **53.49 tok/s**), with 72.32 ms TTFT
+(+7.7%), 1,240.36 ms e2e (+3.8%), 8.07% warm draft acceptance, 2.211 tokens
+per verification, and **10/21** greedy matches against undrafted-before.
+
+| Config | Decode p50 / p90 (tok/s) | TTFT p50 (ms) | e2e p50 (ms) | Draft acceptance | Tokens/verification | Greedy vs before |
+|---|---:|---:|---:|---:|---:|---:|
+| undrafted-before | 53.51 / 54.20 | 66.67 | 1,194.84 | — | — | reference |
+| DFlash2 Q4_K_M n-max 7 | 43.03 / 48.01 | 69.86 | 1,248.19 | 0.14134 | 1.989 | 10/21 |
+| DFlash2 Q4_K_M n-max 15 | 49.55 / 60.81 | 72.32 | 1,240.36 | 0.08074 | 2.211 | 10/21 |
+| DFlash2 Q8_0 n-max 15 | 47.48 / 60.31 | 72.12 | 1,283.68 | 0.08215 | 2.232 | 10/21 |
+| DSpark Q4_K_M n-max 8, p-min 0.5 | 34.88 / 41.56 | 72.04 | 1,696.15 | 0.45968 | 1.965 | 13/21 |
+| DSpark Q8_0 n-max 8, p-min 0.5 | 35.07 / 40.77 | 72.07 | 1,678.23 | 0.44376 | 1.965 | 11/21 |
+| undrafted-after | 53.48 / 55.15 | 67.62 | 1,194.21 | — | — | 21/21 |
+
+Caveats:
+
+- Every run had 2 of 23 warm turns fail output sanity (`reasoning_leak`), so
+  every run has `run_status=failed` and `failure_counts_by_reason={"reasoning_leak":2}`.
+  Greedy comparisons use the 21 successful warm turns as the compared
+  denominator (cold turn 0 and the two failed warm turns are excluded).
+- DSpark had much higher draft-token acceptance (~44-46%) and 1.965 tokens
+  per verification, but its decode still fell to 34.88-35.07 tok/s and it
+  generated 2,257-2,283 OC3 overcurrent events.
+- Tokens per verification is computed from the warm successful turns using the
+  server log's per-turn draft-step counts, not from a hardcoded Nanbeige layer
+  count or draft length.
+- On this Jetson Orin Nano, undrafted LFM3-1.7B QAD-Q4_0 is already fast
+  (about 53.5 tok/s, ~18.7 ms/token), so 2.0-2.2 tokens per verification on
+  short spoken prompts do not amortize draft and verification overhead.
+  **Recommendation: keep undrafted for the voice loop**; only revisit drafters
+  for longer, more predictable outputs.
 
 ## Results
 
