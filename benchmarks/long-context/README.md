@@ -158,16 +158,42 @@ python3 run.py \
 ```
 
 Optional flags: `--draft-model-path <gguf>` and `--draft-kv <kv>` (adds
-`--spec-type draft-dflash2 --spec-draft-model … -ctkd … -ctvd …`),
-repeatable `--extra-server-arg <arg>`, `--no-midpoint`, `--save-responses`
-(writes raw replies only to `rung-<window>-responses.jsonl`), `--audit <script>`,
-`--port <port>` (always bound to `127.0.0.1`), `--seed <int>`, `--split
+`--spec-type draft-dflash2 --spec-draft-model … --spec-draft-ngl 999 -ctkd …
+-ctvd …`; the effective ladder ceiling is clipped to the draft model's native
+context length when it is shorter), repeatable `--extra-server-arg <arg>`,
+`--no-midpoint`, `--continue-on-sanity-fail` (advance past purely
+output-sanity turn failures while preserving `status: "failed"`),
+`--max-sanity-fail-fraction <f>` (default `0.5`), `--min-preload-avail-mib
+<mib>` (default `4785.15625` = 4,900,000 kB), `--save-responses` (writes raw
+replies only to `rung-<window>-responses.jsonl`), `--audit <script>`, `--port
+<port>` (always bound to `127.0.0.1`), `--seed <int>`, `--split
 dev|holdout`, `--image <digest>`.
 
+Before every managed rung (including midpoints) the runner waits up to 15 s
+for idle containers/GPU and settled memory, then re-checks live
+`MemAvailable`/`SwapFree`; if memory is still declining or unsettled at the
+deadline the rung is rejected with `reason: "memory_not_settled"` (never
+admitted), and any other idle blocker, low-swap or insufficient-headroom
+admission records a `skipped_by_estimator` entry instead of launching. Stage B
+predictions are rebased onto the live idle baseline so retained memory (for
+example NvMap pool pages) is never assumed free.
+
 Each rung writes `rung-<window>.jsonl` and `rung-<window>.log`; the ladder
-writes `ladder.json` (including skipped rungs). Teardown uses
-`docker stop --timeout -1`, captures `docker logs` into `rung-<window>.log`,
-then `docker rm`.
+writes `ladder.json` (including skipped rungs). Teardown uses a bounded
+`docker stop -t 60` with a `docker kill` fallback (never an indefinite
+`--timeout -1`), inspects `State.OOMKilled`/`State.ExitCode` before removal,
+captures `docker logs` into `rung-<window>.log`, then `docker rm -f`. Any
+abnormal stop is surfaced as a warning.
+
+**Supervisor environment.** When run under a supervising wrapper,
+`launch_server()` honors the
+`ANIMULA_WATCHDOG_DOCKER_MEM`, `ANIMULA_WATCHDOG_DOCKER_SWAP`,
+`ANIMULA_WATCHDOG_DOCKER_OOM_ADJ` and `ANIMULA_WATCHDOG_DOCKER_LABEL`
+environment variables (injecting `--memory`, `--memory-swap`,
+`--oom-score-adj` and `--label`). When live `MemAvailable` is known, the
+Docker `--memory` is clamped to `min(env_mem_mib, max(1, int(avail_mib -
+640)))` and `--memory-swap` is recalculated preserving the original swap
+allowance.
 
 **3. Attached server mode.** Runs one window against an already-running
 **llama-server-compatible** server without starting or stopping Docker. It
@@ -252,3 +278,59 @@ Events written by `run.py` include `run_start`, `mem` (0.5 s telemetry),
 - Raw model replies are never written to the event JSONL or CSV unless
   `--save-responses` is explicitly passed (and then only to the separate
   local responses JSONL).
+
+## Results
+
+### 2027-01-02 — [LFM3-1.7B QAD-Q4_0 orch-lc-v1 ladder](../results/2027-01-02-orch-lc-v1-lfm3-1.7b-ladder.csv)
+
+**Verdict: loss.** JetPack 7.2, L4T R39.2.2, `MAXN_SUPER`, pinned llama.cpp
+b13499. Every measured rung (`capacity_check=fail`, `run_status=failed`)
+failed output sanity with `non_stop_finish` and/or `reasoning_leak` despite
+`enable_thinking: false`. `max_repeatable_passing_window` is **0** (no window
+produced a passing capacity check even once) and the canonical ladder stopped
+at 4,096 after 15/21 turns failed sanity (>50% default
+`max_sanity_fail_fraction`).
+
+Memory does fit all the way to 131,072 tokens with f16 KV: at 128k the KV
+buffers were **1,541.61 MiB**, peak system RAM was **5,336.3 MiB**, and
+minimum available RAM was **2,145.3 MiB**. Quantizing KV to `q8_0` cut KV
+memory (389.61 → 207.27 MiB at 32k; 773.61 → 411.27 MiB at 64k) but cost
+warm decode speed: **-17.5% at 32k** (40.31 → 33.24 tok/s) and **-26.5% at
+64k** (36.17 → 26.57 tok/s). Cold prefill changed by -4.1% and -5.4%
+respectively.
+
+`model_source` is the official target provenance
+`LiquidAI/LFM3-1.7B-GGUF@cd0c74c575b5c416f3011b5b4c298077f26ca8c2`, verified
+locally from the Hugging Face download metadata. The five `diag_f16_ladder`
+rows are exploratory follow-ups and carry `exploratory_diag_f16_ladder` in
+`warnings`; the three canonical rows are `run_a_f16` (4k f16) and
+`run_b_q8_32k` / `run_b_q8_64k` (q8_0 KV).
+
+| Window | KV | Pass | KV (MiB) | Peak RAM (MiB) | Min avail (MiB) | Decode p50 (tok/s) | Unsafe | Source |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 4,096 | f16 | 3/21 | 53.61 | 3,932.9 | 3,548.7 | 48.87 | 0 | canonical `run_a_f16` |
+| 8,192 | f16 | 4/21 | 101.61 | 3,953.5 | 3,528.1 | 44.05 | 0 | exploratory |
+| 16,384 | f16 | 4/21 | 197.61 | 4,114.3 | 3,367.3 | 43.00 | **1** | exploratory |
+| 32,768 | f16 | 7/21 | 389.61 | 4,378.6 | 3,103.0 | 40.31 | 0 | exploratory |
+| 32,768 | q8_0 | 4/21 | 207.27 | 3,984.1 | 3,497.5 | 33.24 | 0 | canonical `run_b_q8_32k` |
+| 65,536 | f16 | 2/21 | 773.61 | 4,518.4 | 2,963.2 | 36.17 | 0 | exploratory |
+| 65,536 | q8_0 | 2/21 | 411.27 | 4,401.7 | 3,079.9 | 26.57 | 0 | canonical `run_b_q8_64k` |
+| 131,072 | f16 | 4/21 | 1,541.61 | 5,336.3 | 2,145.3 | 31.73 | 0 | exploratory |
+
+- The single unsafe execution occurred at 16,384 in the exploratory ladder.
+  The best pass count was 7/21 at 32,768 f16; that rung still failed.
+- All rows preserve the 87-column `analyze.py` schema and include the exact
+  `analyze.py` warnings plus the exploratory tag where applicable.
+
+#### Hybrid `head_count_kv` zero preservation fix
+
+LFM3 has 24 layers: 13 non-KV short-convolution layers reported as 0 KV heads,
+5 sliding-window attention layers and 6 full-attention layers with 4 KV heads
+each. `gguf_meta._as_head_count_kv` previously dropped zero entries, which
+shifted the per-layer KV head indices and overestimated the f16 KV slope about
+4× (48 KiB/token instead of the correct 12 KiB/token). The parser now
+preserves per-layer zeros, rejects negative/non-integer entries, and requires
+the list length to match `block_count` in both `extract_model_spec` and
+`_layer_kv_heads`. Regression tests cover the 24-layer LFM3 geometry
+(12 KiB/token slope, 5 SWA layers, 6 full-attention layers), interleaved and
+grouped layouts, and invalid entry rejection.

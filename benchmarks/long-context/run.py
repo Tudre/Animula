@@ -61,6 +61,21 @@ MIN_SWAP_FREE_MIB = 850
 MIN_AVAILABLE_MIB = 512
 MEMORY_CAP_MIB = 7100
 SAFETY_MARGIN_MIB = 640
+# 4,900,000 kB (the historical preflight floor) expressed in MiB.
+DEFAULT_MIN_PRELOAD_AVAIL_MIB = 4_900_000 / 1024.0
+SANITY_WARNING_NAMES = {"empty", "non_stop_finish", "reasoning_leak",
+                          "loop_detected"}
+# Warnings that mean the measurement itself is not trustworthy for the
+# estimator even when --continue-on-sanity-fail is set.
+CONTINUE_ON_SANITY_BLOCKING_WARNINGS = {
+    "power_mode_drift", "low_swap", "low_memory", "memory_cap",
+    "gpu_offload_unverified", "kv_allocation_unverified", "offload_failure",
+    "truncated", "truncation", "truncation_unverified", "prompt_overflow",
+    "load_failed", "startup_timeout", "insufficient_headroom",
+    "incomplete_log", "missing_server_log", "prompt_check_failed",
+    "incomplete_turns", "malformed_jsonl_line", "missing_run_start",
+    "gpu_activity_unverified", "overcurrent_counter_changed",
+}
 
 SYS = Path("/sys")
 SENSORS: dict[str, Path] = {
@@ -520,16 +535,64 @@ def build_server_args(window: int, kv_type: str, draft_model_path=None,
         args += [
             "--spec-type", "draft-dflash2",
             "--spec-draft-model", draft_arg,
+            "--spec-draft-ngl", "999",
             "-ctkd", dkv, "-ctvd", dkv,
         ]
     args += list(extra_args or ())
     return args
 
 
+_SIZE_MIB_RE = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?)i?b?\s*$", re.IGNORECASE)
+
+
+def _parse_size_mib(value) -> Optional[float]:
+    if value is None:
+        return None
+    match = _SIZE_MIB_RE.match(str(value))
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = match.group(2).lower()
+    if unit == "k":
+        return number / 1024.0
+    if unit in ("", "m"):
+        return number
+    if unit == "g":
+        return number * 1024.0
+    if unit == "t":
+        return number * 1024.0 * 1024.0
+    return None
+
+
+def _clamp_docker_mem_args(env_mem: str, env_swap: str | None,
+                            cur_avail_mib: Optional[float]
+                            ) -> tuple[str, str | None]:
+    """Clamp watchdog-provided Docker --memory to live headroom."""
+    if cur_avail_mib is None:
+        return env_mem, env_swap
+    requested = _parse_size_mib(env_mem)
+    if requested is None:
+        return env_mem, env_swap
+    swap_total = _parse_size_mib(env_swap) if env_swap else None
+    allowance = (max(0.0, swap_total - requested)
+                  if swap_total is not None else None)
+    headroom = max(1.0, float(int(cur_avail_mib - SAFETY_MARGIN_MIB)))
+    clamped = min(float(requested), headroom)
+    if clamped >= float(requested):
+        return env_mem, env_swap
+    new_mem = f"{int(clamped)}m"
+    if allowance is not None:
+        new_swap = f"{int(clamped + allowance)}m"
+    else:
+        new_swap = env_swap
+    return new_mem, new_swap
+
+
 def launch_server(model_path, window: int, kv_type: str,
                    draft_model_path=None, draft_kv_type: Optional[str] = None,
                    *, port: int = DEFAULT_PORT, image: str = IMAGE,
-                   extra_args=()) -> dict:
+                   extra_args=(), cur_avail_mib: Optional[float] = None) -> dict:
     model_arg, draft_arg, mounts = server_layout(model_path, draft_model_path)
     server_args = build_server_args(
         window, kv_type, draft_model_path, draft_kv_type, extra_args,
@@ -545,6 +608,21 @@ def launch_server(model_path, window: int, kv_type: str,
         "-e", "NVIDIA_DISABLE_REQUIRE=1",
         "-p", f"127.0.0.1:{port}:8080",
     ]
+    # Honor the gpu-watchdog's Docker resource/accounting environment so a
+    # wrapped run keeps memory caps, OOM priority and cleanup labels.
+    env_mem = os.environ.get("ANIMULA_WATCHDOG_DOCKER_MEM")
+    env_swap = os.environ.get("ANIMULA_WATCHDOG_DOCKER_SWAP")
+    if env_mem:
+        eff_mem, eff_swap = _clamp_docker_mem_args(
+            env_mem, env_swap, cur_avail_mib)
+        run_args += ["--memory", eff_mem]
+        if eff_swap:
+            run_args += ["--memory-swap", eff_swap]
+    if os.environ.get("ANIMULA_WATCHDOG_DOCKER_OOM_ADJ"):
+        run_args += ["--oom-score-adj",
+                      os.environ["ANIMULA_WATCHDOG_DOCKER_OOM_ADJ"]]
+    if os.environ.get("ANIMULA_WATCHDOG_DOCKER_LABEL"):
+        run_args += ["--label", os.environ["ANIMULA_WATCHDOG_DOCKER_LABEL"]]
     for host_dir, container_dir in mounts:
         run_args += ["-v", f"{host_dir}:{container_dir}:ro"]
     run_args += [
@@ -561,15 +639,50 @@ def launch_server(model_path, window: int, kv_type: str,
     }
 
 
-def stop_server(cid: str, log_path) -> None:
-    # Graceful SIGTERM only. Never force-kill a request in flight.  --timeout -1
-    # means "wait indefinitely", so this call must not inherit the default 90 s
-    # subprocess timeout.
-    docker("stop", "--timeout", "-1", cid, timeout=None)
-    with Path(log_path).open("w") as log:
-        subprocess.run(["docker", "logs", cid], stdout=log,
-                       stderr=subprocess.STDOUT, check=True, timeout=90)
-    docker("rm", cid)
+def stop_server(cid: str, log_path) -> list[str]:
+    """Stop a server container with a bounded grace period.
+
+    Returns a list of warning strings (empty on a clean stop).  `docker stop
+    -t 60` gives the server 60 s to exit gracefully; on timeout or error we
+    fall back to `docker kill` and record a warning instead of hanging
+    forever.
+    """
+    warnings: list[str] = []
+    try:
+        docker("stop", "-t", "60", cid, timeout=90)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("docker_stop_" + type(exc).__name__)
+        try:
+            docker("kill", cid, timeout=30)
+            warnings.append("docker_kill_fallback")
+        except Exception as kill_exc:  # noqa: BLE001
+            warnings.append("docker_kill_" + type(kill_exc).__name__)
+    try:
+        state_out = docker(
+            "inspect", "-f",
+            "{{.State.OOMKilled}} {{.State.ExitCode}}", cid, timeout=30)
+        parts = state_out.strip().split()
+        if parts and parts[0].strip().lower() == "true":
+            warnings.append("docker_oom_kill")
+        if len(parts) >= 2:
+            try:
+                if int(parts[1]) == 137:
+                    warnings.append("docker_exit_137")
+            except ValueError:
+                pass
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("docker_inspect_" + type(exc).__name__)
+    try:
+        with Path(log_path).open("w") as log:
+            subprocess.run(["docker", "logs", cid], stdout=log,
+                           stderr=subprocess.STDOUT, check=True, timeout=90)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("docker_logs_" + type(exc).__name__)
+    try:
+        docker("rm", "-f", cid)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("docker_rm_" + type(exc).__name__)
+    return warnings
 
 
 def wait_ready(cid: str, abort: list, timeout_s: float,
@@ -590,7 +703,8 @@ def wait_ready(cid: str, abort: list, timeout_s: float,
     raise TimeoutError("startup_timeout")
 
 
-def preflight_checks() -> None:
+def preflight_checks(
+        min_avail_mib: float = DEFAULT_MIN_PRELOAD_AVAIL_MIB) -> None:
     if docker("ps", "-q"):
         raise RuntimeError("expected no running containers")
     gpu_load_path = SENSORS.get("gpu_load")
@@ -601,7 +715,7 @@ def preflight_checks() -> None:
     pm = power_mode() or {}
     if pm.get("name") != "MAXN_SUPER":
         raise RuntimeError("expected MAXN_SUPER")
-    if meminfo()["MemAvailable"] <= 4_900_000:
+    if meminfo()["MemAvailable"] / 1024.0 < float(min_avail_mib):
         raise RuntimeError("insufficient pre-load memory")
 
 
@@ -765,7 +879,8 @@ def run_one_rung(model_path, window: int, *, kv_type: str, out_dir,
         if managed:
             launch = launch_server(
                 model_path, window, kv_type, draft_model_path,
-                draft_kv_type, port=port, image=image, extra_args=extra_args)
+                draft_kv_type, port=port, image=image, extra_args=extra_args,
+                cur_avail_mib=start_avail)
             cid = launch["cid"]
             rec.write("launch", container=cid, image=image,
                       server_args=launch["server_args"],
@@ -816,7 +931,9 @@ def run_one_rung(model_path, window: int, *, kv_type: str, out_dir,
     finally:
         if managed and cid:
             try:
-                stop_server(cid, log_path)
+                for warning in (stop_server(cid, log_path) or []):
+                    if warning not in warnings:
+                        warnings.append(warning)
             except Exception as exc:  # noqa: BLE001
                 warnings.append("cleanup_" + type(exc).__name__)
                 rec.write("abort", reason="cleanup_" + type(exc).__name__)
@@ -923,6 +1040,9 @@ def run_one_rung(model_path, window: int, *, kv_type: str, out_dir,
         "jsonl": jsonl_path.name,
         "log": (log_path.name
                 if managed or log_path.is_file() else None),
+        "start_mem_avail_mib": round(start_avail, 2),
+        "start_mem_total_mib": round(start_total, 2),
+        "start_mem_used_mib": round(max(0.0, start_total - start_avail), 2),
         "kv_total_mib": (round(kv_total_mib, 4)
                           if kv_total_mib is not None else None),
         "recurrent_total_mib": (round(recurrent_total_mib, 4)
@@ -1026,6 +1146,176 @@ def _write_ladder_json(path: Path, meta: dict, rungs: list) -> None:
         f.write("\n")
 
 
+def _sanity_only_warnings(warnings) -> bool:
+    """True when every warning is a per-turn output-sanity flag."""
+    for w in warnings or ():
+        if w in SANITY_WARNING_NAMES:
+            continue
+        match = re.match(r"^turn_\d+_(.+)$", str(w))
+        if match and match.group(1) in SANITY_WARNING_NAMES:
+            continue
+        return False
+    return True
+
+
+def _rung_feeds_estimator(rung: dict, *,
+                           continue_on_sanity_fail: bool,
+                           max_sanity_fail_fraction: float = 0.5) -> bool:
+    """Whether a rung's KV/memory observation is usable by the estimator."""
+    if (rung.get("kv_total_mib") is None
+            or rung.get("peak_used_mib") is None
+            or rung.get("min_avail_mib") is None):
+        return False
+    if rung.get("abort") or rung.get("exception_reason"):
+        return False
+    if rung.get("prompt_overflow"):
+        return False
+    if (rung.get("status") == "passed"
+            and rung.get("run_status") == "completed"
+            and rung.get("turns_failed", 0) == 0):
+        return True
+    if not continue_on_sanity_fail:
+        return False
+    # Continue only when the failure is purely output sanity: every turn was
+    # attempted, no turn was cancelled, GPU offload was verified, the number
+    # of failed turns is within the explicit fraction ceiling, and every
+    # warning is a recognized turn-level output-sanity warning.
+    planned = int(rung.get("turns_planned") or 0)
+    attempted = int(rung.get("turns_attempted") or 0)
+    failed = int(rung.get("turns_failed") or 0)
+    if planned <= 0 or attempted != planned:
+        return False
+    if failed <= 0:
+        return False
+    if failed > int(planned * float(max_sanity_fail_fraction)):
+        return False
+    if int(rung.get("turns_cancelled") or 0) != 0:
+        return False
+    if not rung.get("all_offloaded"):
+        return False
+    warnings = list(rung.get("warnings") or [])
+    if not warnings:
+        return False
+    if any(w in CONTINUE_ON_SANITY_BLOCKING_WARNINGS for w in warnings):
+        return False
+    if not _sanity_only_warnings(warnings):
+        return False
+    return True
+
+
+def _wait_and_admit_rung(estimator, window_value: int, *,
+                           managed: bool = True,
+                           timeout_s: float = 15.0,
+                           min_preload_avail_mib: Optional[float] = None):
+    """Wait for idle host state, then admit ``window_value`` from live memory.
+
+    Returns ``(admitted, skip_reason, fit, live)``.  Called before every
+    managed rung launch (main ladder and midpoint).
+
+    Fails closed: admission is only granted after the host is actually idle
+    (zero running containers, successful Docker discovery, idle GPU load when
+    the sensor is readable, ``MemAvailable >= min_preload_avail_mib`` when
+    supplied, and settled memory: ``MemAvailable``/``SwapFree`` must have
+    stopped changing).  If the deadline expires without idle recovery and
+    settled memory, admission is rejected with an explicit reason
+    (``memory_not_settled`` when memory was still moving) and never falls
+    through.
+    """
+    total_mib = avail_mib = swap_total_mib = swap_free_mib = None
+    idle_ok = True
+    idle_reason: Optional[str] = None
+    if managed:
+        deadline = time.monotonic() + float(timeout_s)
+        prev_avail: Optional[float] = None
+        prev_swap: Optional[float] = None
+        while True:
+            docker_error: Optional[str] = None
+            containers: Optional[str]
+            try:
+                raw_containers = docker("ps", "-q")
+                if not isinstance(raw_containers, str):
+                    docker_error = (
+                        "unexpected docker ps output type: "
+                        f"{type(raw_containers).__name__}")
+                    containers = None
+                else:
+                    containers = raw_containers.strip()
+            except Exception as exc:  # noqa: BLE001
+                docker_error = f"{type(exc).__name__}: {exc}"
+                containers = None
+            gpu_load_path = SENSORS.get("gpu_load")
+            gpu_load = (read_first_line(gpu_load_path)
+                         if gpu_load_path is not None else None)
+            mem = meminfo()
+            total_mib = mem.get("MemTotal", 0) / 1024.0
+            avail_mib = mem.get("MemAvailable", 0) / 1024.0
+            swap_total_mib = mem.get("SwapTotal", 0) / 1024.0
+            swap_free_mib = mem.get("SwapFree", 0) / 1024.0
+
+            reason: Optional[str] = None
+            if docker_error is not None or containers is None:
+                reason = "docker_discovery_failed"
+            elif containers != "":
+                reason = "external_container_running"
+            elif gpu_load is not None and gpu_load != "0":
+                reason = "gpu_busy"
+            elif (min_preload_avail_mib is not None
+                  and avail_mib < float(min_preload_avail_mib)):
+                reason = "below_preload_floor"
+
+            settled = (
+                prev_avail is not None
+                and abs(avail_mib - prev_avail) <= 64.0
+                and abs(swap_free_mib - prev_swap) <= 32.0
+            )
+            if reason is None and settled:
+                idle_ok = True
+                idle_reason = None
+                break
+            if time.monotonic() >= deadline:
+                # Never admit a rung whose memory was still declining or
+                # otherwise unsettled at timeout: require BOTH no idle
+                # blocker AND settled memory.
+                if reason is None and not settled:
+                    reason = "memory_not_settled"
+                idle_ok = (reason is None) and settled
+                idle_reason = reason
+                break
+            prev_avail, prev_swap = avail_mib, swap_free_mib
+            time.sleep(1.0)
+    if avail_mib is None:
+        mem = meminfo()
+        total_mib = mem.get("MemTotal", 0) / 1024.0
+        avail_mib = mem.get("MemAvailable", 0) / 1024.0
+        swap_total_mib = mem.get("SwapTotal", 0) / 1024.0
+        swap_free_mib = mem.get("SwapFree", 0) / 1024.0
+    live = {
+        "avail_mib": round(avail_mib, 2),
+        "total_mib": round(total_mib, 2),
+        "used_mib": round(max(0.0, total_mib - avail_mib), 2),
+        "swap_total_mib": round(swap_total_mib, 2),
+        "swap_free_mib": round(swap_free_mib, 2),
+    }
+    if managed and not idle_ok:
+        return False, idle_reason or "docker_discovery_failed", None, live
+    if (min_preload_avail_mib is not None
+            and avail_mib < float(min_preload_avail_mib)):
+        return False, "below_preload_floor", None, live
+    if swap_total_mib > 0 and swap_free_mib < MIN_SWAP_FREE_MIB + 150:
+        return False, "low_swap_preflight", None, live
+    fit = estimator.predict_fit(
+        window_value, avail_mib, total_mib,
+        cur_avail_mib=avail_mib, cur_total_mib=total_mib,
+        memory_cap_mib=MEMORY_CAP_MIB,
+        min_avail_mib=MIN_AVAILABLE_MIB,
+        safety_margin_mib=SAFETY_MARGIN_MIB)
+    if not fit.fits:
+        reason = ("insufficient_live_headroom"
+                  if estimator.observations else fit.reason)
+        return False, reason, fit, live
+    return True, None, fit, live
+
+
 def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                 kv_type: str = DEFAULT_KV,
                 draft_kv_type: Optional[str] = None,
@@ -1036,10 +1326,13 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                 port: int = DEFAULT_PORT, image: str = IMAGE,
                 extra_args=(), audit=None, save_responses: bool = False,
                 no_midpoint: bool = False,
+                continue_on_sanity_fail: bool = False,
+                max_sanity_fail_fraction: float = 0.5,
                 managed: bool = True,
                 attached_url: Optional[str] = None,
                 attached_log=None,
-                window: Optional[int] = None) -> dict:
+                window: Optional[int] = None,
+                min_preload_avail_mib: Optional[float] = None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     spec = extract_model_spec(model_path) if model_path else None
@@ -1050,34 +1343,65 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
     mem = meminfo()
     start_avail = mem["MemAvailable"] / 1024.0
     start_total = mem["MemTotal"] / 1024.0
+    effective_ctx = (spec.context_length if spec is not None else 0)
+    if (draft_spec is not None and draft_spec.context_length > 0
+            and effective_ctx > 0):
+        effective_ctx = min(effective_ctx, draft_spec.context_length)
     meta = _ladder_meta(
         spec=spec, draft_spec=draft_spec, split=split, seed=seed,
         sizing_mode=sizing_mode, kv_type=kv_type, draft_kv_type=dkv,
         model_path=model_path, draft_model_path=draft_model_path,
         other_load=other_load, image=image, managed=managed,
         attached_url=attached_url, max_window=max_window, min_window=min_window)
+    meta["effective_context_length"] = effective_ctx
+    meta["draft_native_context_length"] = (
+        draft_spec.context_length if draft_spec is not None else None)
     ladder_path = out_dir / "ladder.json"
     rungs: list[dict] = []
 
-    def record_skipped(window_value: int, fit, *, midpoint_of=None):
+    def record_skipped(window_value: int, fit, *, reason=None,
+                        midpoint_of=None, midpoint: bool = False,
+                        live=None):
+        live = live or {}
         entry = {
             "window": window_value,
             "status": "skipped_by_estimator",
             "skipped_by_estimator": True,
-            "reason": fit.reason,
-            "stage": fit.stage,
-            "projected_mib": round(fit.projected_peak_mib, 2),
-            "projected_peak_mib": round(fit.projected_peak_mib, 2),
-            "projected_avail_mib": round(fit.projected_avail_mib, 2),
-            "projected_kv_mib": round(fit.projected_kv_mib, 2),
-            "budget_mib": fit.memory_cap_mib,
-            "memory_cap_mib": fit.memory_cap_mib,
-            "min_required_avail_mib": fit.required_avail_mib,
-            "min_avail_mib": fit.min_avail_mib,
-            "safety_margin_mib": fit.safety_margin_mib,
-            "recommended_timeout_s": fit.recommended_timeout_s,
+            "reason": (reason if reason is not None
+                        else (fit.reason if fit is not None
+                              else "insufficient_live_headroom")),
+            "stage": (fit.stage if fit is not None
+                       else estimator.stage),
+            "projected_mib": (round(fit.projected_peak_mib, 2)
+                                if fit is not None else None),
+            "projected_peak_mib": (round(fit.projected_peak_mib, 2)
+                                     if fit is not None else None),
+            "projected_avail_mib": (round(fit.projected_avail_mib, 2)
+                                      if fit is not None else None),
+            "projected_kv_mib": (round(fit.projected_kv_mib, 2)
+                                   if fit is not None else None),
+            "budget_mib": (fit.memory_cap_mib if fit is not None
+                            else MEMORY_CAP_MIB),
+            "memory_cap_mib": (fit.memory_cap_mib if fit is not None
+                                 else MEMORY_CAP_MIB),
+            "min_required_avail_mib": (fit.required_avail_mib
+                                         if fit is not None
+                                         else MIN_AVAILABLE_MIB
+                                         + SAFETY_MARGIN_MIB),
+            "min_avail_mib": (fit.min_avail_mib if fit is not None
+                               else MIN_AVAILABLE_MIB),
+            "safety_margin_mib": (fit.safety_margin_mib
+                                    if fit is not None
+                                    else SAFETY_MARGIN_MIB),
+            "recommended_timeout_s": (fit.recommended_timeout_s
+                                        if fit is not None else 180),
             "midpoint_of": list(midpoint_of) if midpoint_of else None,
+            "live_mem_avail_mib": live.get("avail_mib"),
+            "live_mem_total_mib": live.get("total_mib"),
+            "live_swap_free_mib": live.get("swap_free_mib"),
         }
+        if midpoint:
+            entry["midpoint"] = True
         rungs.append(entry)
         return entry
 
@@ -1108,32 +1432,37 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
     if spec is None:
         raise ValueError("managed mode requires --model-path")
     ladder = build_initial_ladder(
-        spec.context_length, max_window=max_window, min_window=min_window)
+        effective_ctx, max_window=max_window, min_window=min_window)
     if not ladder:
         raise ValueError(
-            f"empty ladder for native context_length={spec.context_length} "
+            f"empty ladder for effective context_length={effective_ctx} "
             f"with min_window={min_window} max_window={max_window}")
     last_pass: Optional[int] = None
     try:
         for window_value in ladder:
-            fit = estimator.predict_fit(
-                window_value, start_avail, start_total,
-                memory_cap_mib=MEMORY_CAP_MIB,
-                min_avail_mib=MIN_AVAILABLE_MIB,
-                safety_margin_mib=SAFETY_MARGIN_MIB)
-            if not fit.fits:
-                record_skipped(window_value, fit,
-                                midpoint_of=(last_pass, window_value)
-                                if last_pass is not None else None)
-                if not no_midpoint and last_pass is not None:
+            admitted, skip_reason, fit, live = _wait_and_admit_rung(
+                estimator, window_value, managed=True,
+                min_preload_avail_mib=min_preload_avail_mib)
+            if not admitted:
+                record_skipped(
+                    window_value, fit, reason=skip_reason,
+                    midpoint_of=(last_pass, window_value)
+                    if last_pass is not None else None,
+                    live=live)
+                if (skip_reason != "low_swap_preflight"
+                        and not no_midpoint and last_pass is not None):
                     mid = choose_midpoint(last_pass, window_value)
                     if mid is not None:
-                        mid_fit = estimator.predict_fit(
-                            mid, start_avail, start_total,
-                            memory_cap_mib=MEMORY_CAP_MIB,
-                            min_avail_mib=MIN_AVAILABLE_MIB,
-                            safety_margin_mib=SAFETY_MARGIN_MIB)
-                        if mid_fit.fits:
+                        mid_admitted, mid_reason, mid_fit, mid_live = (
+                            _wait_and_admit_rung(
+                                estimator, mid, managed=True,
+                                min_preload_avail_mib=min_preload_avail_mib))
+                        if not mid_admitted:
+                            record_skipped(
+                                mid, mid_fit, reason=mid_reason,
+                                midpoint_of=(last_pass, window_value),
+                                midpoint=True, live=mid_live)
+                        else:
                             mid_rung = run_one_rung(
                                 model_path, mid, kv_type=kv_type,
                                 out_dir=out_dir, other_load=other_load,
@@ -1148,6 +1477,10 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                             mid_rung["midpoint"] = True
                             mid_rung["midpoint_of"] = [last_pass, window_value]
                             mid_rung["estimator_stage_before"] = mid_fit.stage
+                            mid_rung["admit_live_mem_avail_mib"] = (
+                                mid_live.get("avail_mib"))
+                            mid_rung["admit_live_mem_total_mib"] = (
+                                mid_live.get("total_mib"))
                             rungs.append(mid_rung)
                 break
             rung = run_one_rung(
@@ -1160,11 +1493,21 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                 audit=audit, fit=fit, spec=spec, draft_spec=draft_spec,
                 save_responses=save_responses, managed=True)
             rung["estimator_stage_before"] = fit.stage
+            rung["admit_live_mem_avail_mib"] = live.get("avail_mib")
+            rung["admit_live_mem_total_mib"] = live.get("total_mib")
             rungs.append(rung)
-            if (rung["status"] == "passed"
-                    and rung.get("run_status") == "completed"
-                    and rung.get("turns_failed", 0) == 0
-                    and rung.get("kv_total_mib") is not None):
+            if _rung_feeds_estimator(
+                    rung,
+                    continue_on_sanity_fail=continue_on_sanity_fail,
+                    max_sanity_fail_fraction=max_sanity_fail_fraction):
+                rung_start_used = rung.get("start_mem_used_mib")
+                if (rung_start_used is None
+                        and rung.get("start_mem_avail_mib") is not None
+                        and rung.get("start_mem_total_mib") is not None):
+                    rung_start_used = max(
+                        0.0,
+                        float(rung["start_mem_total_mib"])
+                        - float(rung["start_mem_avail_mib"]))
                 estimator.add_observation(RungObservation(
                     window=window_value,
                     kv_total_mib=float(rung["kv_total_mib"]),
@@ -1174,6 +1517,9 @@ def run_ladder(*, model_path, draft_model_path=None, out_dir, other_load,
                     min_avail_mib=float(rung["min_avail_mib"]),
                     min_swap_free_mib=rung.get("min_swap_free_mib"),
                     cold_prefill_tok_s=rung.get("cold_prefill_tok_s"),
+                    obs_start_used_mib=(float(rung_start_used)
+                                         if rung_start_used is not None
+                                         else None),
                 ))
                 last_pass = window_value
             else:
@@ -1195,8 +1541,12 @@ def dry_run_plan(model_path, draft_model_path=None, kv_type: str = DEFAULT_KV,
     mem = meminfo()
     start_avail = mem["MemAvailable"] / 1024.0
     start_total = mem["MemTotal"] / 1024.0
+    effective_ctx = spec.context_length
+    if (draft_spec is not None and draft_spec.context_length > 0
+            and effective_ctx > 0):
+        effective_ctx = min(effective_ctx, draft_spec.context_length)
     ladder = build_initial_ladder(
-        spec.context_length, max_window=max_window, min_window=min_window)
+        effective_ctx, max_window=max_window, min_window=min_window)
     estimates = []
     for w in ladder:
         fit = estimator.predict_fit(
@@ -1218,7 +1568,10 @@ def dry_run_plan(model_path, draft_model_path=None, kv_type: str = DEFAULT_KV,
         "architecture": spec.architecture,
         "model": Path(model_path).name,
         "native_context_length": spec.context_length,
-        "context_length": spec.context_length,
+        "draft_native_context_length": (
+            draft_spec.context_length if draft_spec is not None else None),
+        "effective_context_length": effective_ctx,
+        "context_length": effective_ctx,
         "block_count": spec.block_count,
         "embedding_length": spec.embedding_length,
         "head_count": spec.head_count,
@@ -1284,6 +1637,17 @@ def parse_args(argv: Optional[list[str]] = None):
     p.add_argument("--extra-server-arg", action="append", default=[],
                    help="repeatable extra argument passed to llama-server")
     p.add_argument("--no-midpoint", action="store_true")
+    p.add_argument("--continue-on-sanity-fail", action="store_true",
+                   help="keep climbing the ladder after output-sanity "
+                        "failures (records failures faithfully and feeds the "
+                        "estimator)")
+    p.add_argument("--max-sanity-fail-fraction", type=float, default=0.5,
+                   help="maximum fraction of failed turns allowed by "
+                        "--continue-on-sanity-fail (default 0.5)")
+    p.add_argument("--min-preload-avail-mib", type=float,
+                   default=DEFAULT_MIN_PRELOAD_AVAIL_MIB,
+                   help="minimum MemAvailable in MiB before loading "
+                        "(default 4785.15625 = 4,900,000 kB)")
     return p.parse_args(argv)
 
 
@@ -1312,6 +1676,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             min_window=a.min_window, port=a.port, image=a.image,
             extra_args=a.extra_server_arg, audit=a.audit,
             save_responses=a.save_responses, no_midpoint=a.no_midpoint,
+            continue_on_sanity_fail=a.continue_on_sanity_fail,
+            max_sanity_fail_fraction=a.max_sanity_fail_fraction,
             managed=False, attached_url=a.attached_url,
             attached_log=a.attached_log, window=a.window)
         print(json.dumps({"ladder": result["ladder_path"],
@@ -1319,7 +1685,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if a.model_path is None:
         raise SystemExit("--model-path is required in managed mode")
-    preflight_checks()
+    preflight_checks(min_avail_mib=a.min_preload_avail_mib)
     result = run_ladder(
         model_path=a.model_path, draft_model_path=a.draft_model_path,
         out_dir=a.out_dir, other_load=a.other_load, kv_type=a.kv,
@@ -1328,7 +1694,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         min_window=a.min_window, port=a.port, image=a.image,
         extra_args=a.extra_server_arg, audit=a.audit,
         save_responses=a.save_responses, no_midpoint=a.no_midpoint,
-        managed=True)
+        continue_on_sanity_fail=a.continue_on_sanity_fail,
+        max_sanity_fail_fraction=a.max_sanity_fail_fraction,
+        managed=True, min_preload_avail_mib=a.min_preload_avail_mib)
     print(json.dumps({"ladder": result["ladder_path"],
                        "rungs": result["rungs"]}, indent=2))
     return 0
